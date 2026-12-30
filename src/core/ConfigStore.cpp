@@ -247,8 +247,6 @@ std::wstring ConfigStore::GetConfigPath() {
 void ConfigStore::PopulateDefaultConfig(AppConfig& config) {
     config = AppConfig{};
     config.nextId = 1001;
-    // 默认给内置剪贴板历史绑定 Alt+V
-    config.pluginHotkeys[L"clipboard_history"] = { MOD_ALT, 'V' };
 
     Group defaultGroup;
     defaultGroup.id = config.nextId++;
@@ -411,8 +409,6 @@ bool ConfigStore::LoadFromFile(const std::wstring& filePath, AppConfig& outConfi
                 }
             }
         }
-    } else {
-        cfg.pluginHotkeys[L"clipboard_history"] = { MOD_ALT, 'V' };
     }
 
     if (const auto* pMeta = root.get("pluginCustomMeta"); pMeta && pMeta->type == JsonVal::Object) {

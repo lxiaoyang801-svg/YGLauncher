@@ -273,7 +273,7 @@ void D2DRenderer::DrawWebIconPlaceholder(const D2D1_RECT_F& rect) {
     m_rt->DrawLine(D2D1::Point2F(cx - dx, cy + dy), D2D1::Point2F(cx + dx, cy + dy), white, sw * 0.78f);
 }
 
-void D2DRenderer::DrawPluginTypeIcon(const D2D1_RECT_F& rect, int pluginType, bool loaded, bool isClipboard) {
+void D2DRenderer::DrawPluginTypeIcon(const D2D1_RECT_F& rect, int pluginType, bool loaded) {
     if (!m_rt) return;
 
     // 居中正方形绘制，保证 1:1 比例不拉伸变形
@@ -285,9 +285,7 @@ void D2DRenderer::DrawPluginTypeIcon(const D2D1_RECT_F& rect, int pluginType, bo
     D2D1_RECT_F sq = D2D1::RectF(cx - s * 0.5f, cy - s * 0.5f, cx + s * 0.5f, cy + s * 0.5f);
 
     uint32_t bgHex = 0x4F46E5; // 现代靛蓝（通用 DLL 插件）
-    if (isClipboard) {
-        bgHex = loaded ? 0x2563EB : 0x9CA3AF; // 清爽科技蓝（剪贴板）
-    } else if (pluginType == 0) {
+    if (pluginType == 0) {
         bgHex = loaded ? 0x4F46E5 : 0x9CA3AF;
     } else if (pluginType == 1) {
         bgHex = 0x059669; // 翡翠绿（Python 脚本）
@@ -301,23 +299,7 @@ void D2DRenderer::DrawPluginTypeIcon(const D2D1_RECT_F& rect, int pluginType, bo
     auto* white = Brush(Hex(0xFFFFFF));
     auto* whiteSoft = Brush(Hex(0xFFFFFF, 0.85f));
 
-    if (isClipboard) {
-        // 精致剪贴板矢量图标：外框纸板 + 顶部夹子 + 两条文字线
-        D2D1_RECT_F board = D2D1::RectF(sq.left + s * 0.24f, sq.top + s * 0.26f,
-                                        sq.right - s * 0.24f, sq.bottom - s * 0.18f);
-        m_rt->DrawRoundedRectangle(D2D1::RoundedRect(board, s * 0.08f, s * 0.08f), white, std::max(1.1f, s * 0.07f));
-        // 顶部小夹子
-        D2D1_RECT_F clip = D2D1::RectF(cx - s * 0.16f, sq.top + s * 0.17f,
-                                       cx + s * 0.16f, sq.top + s * 0.31f);
-        m_rt->FillRoundedRectangle(D2D1::RoundedRect(clip, s * 0.06f, s * 0.06f), white);
-        // 纸板内两条横线
-        float lx1 = sq.left + s * 0.35f;
-        float lx2 = sq.right - s * 0.35f;
-        float ly1 = sq.top + s * 0.50f;
-        float ly2 = sq.top + s * 0.66f;
-        m_rt->DrawLine(D2D1::Point2F(lx1, ly1), D2D1::Point2F(lx2, ly1), whiteSoft, std::max(1.0f, s * 0.065f));
-        m_rt->DrawLine(D2D1::Point2F(lx1, ly2), D2D1::Point2F(lx2 - s * 0.10f, ly2), whiteSoft, std::max(1.0f, s * 0.065f));
-    } else if (pluginType == 0) {
+    if (pluginType == 0) {
         // 现代扩展模块矢量图标（3 宫格 + 右上角微偏移扩展块，替代土气 DLL 文字）
         float b = s * 0.21f;
         float gap = s * 0.08f;

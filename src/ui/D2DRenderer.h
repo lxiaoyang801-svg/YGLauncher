@@ -43,7 +43,7 @@ public:
     void DrawMissingBadge(float cx, float cy, float radius);
     void DrawMissingPlaceholder(const D2D1_RECT_F& rect);
     void DrawWebIconPlaceholder(const D2D1_RECT_F& rect);
-    void DrawPluginTypeIcon(const D2D1_RECT_F& rect, int pluginType, bool loaded, bool isClipboard = false);
+    void DrawPluginTypeIcon(const D2D1_RECT_F& rect, int pluginType, bool loaded);
 
     static D2D1_COLOR_F Hex(uint32_t rgb, float alpha = 1.0f);
 

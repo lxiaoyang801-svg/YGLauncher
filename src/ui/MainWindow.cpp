@@ -1232,9 +1232,6 @@ void MainWindow::DrawPluginBar(ID2D1HwndRenderTarget* rt, const ThemePalette& pa
         if (!customIcon.empty()) bmp = m_iconCache.GetCustomIconBitmap(rt, customIcon);
         if (!bmp) bmp = m_iconCache.GetFileBitmap(rt, entry.filePath);
 
-        bool isClipboardPlug = (entry.filePath.find(L"ClipboardHistory") != std::wstring::npos ||
-                                entry.name.find(L"剪贴板") != std::wstring::npos);
-
         if (iconOnly) {
             if (bmp) {
                 float padX = ((r.right - r.left) - 18.0f) * 0.5f;
@@ -1242,7 +1239,7 @@ void MainWindow::DrawPluginBar(ID2D1HwndRenderTarget* rt, const ThemePalette& pa
                                1.0f, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR);
             } else {
                 D2D1_RECT_F glyphRect = D2D1::RectF(r.left + 4.0f, r.top + 4.0f, r.right - 4.0f, r.bottom - 4.0f);
-                m_renderer.DrawPluginTypeIcon(glyphRect, static_cast<int>(entry.type), entry.loaded && !entry.faulted, isClipboardPlug);
+                m_renderer.DrawPluginTypeIcon(glyphRect, static_cast<int>(entry.type), entry.loaded && !entry.faulted);
             }
         } else {
             if (bmp) {
@@ -1250,7 +1247,7 @@ void MainWindow::DrawPluginBar(ID2D1HwndRenderTarget* rt, const ThemePalette& pa
                                1.0f, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR);
             } else {
                 D2D1_RECT_F glyphRect = D2D1::RectF(r.left + 5.0f, r.top + 4.0f, r.left + 23.0f, r.bottom - 4.0f);
-                m_renderer.DrawPluginTypeIcon(glyphRect, static_cast<int>(entry.type), entry.loaded && !entry.faulted, isClipboardPlug);
+                m_renderer.DrawPluginTypeIcon(glyphRect, static_cast<int>(entry.type), entry.loaded && !entry.faulted);
             }
 
             std::wstring dispName = GetPluginDisplayName(entry);
@@ -1928,7 +1925,6 @@ void MainWindow::OpenSettingsWindow() {
         def.nextId = m_config.nextId;
         def.activeGroupIndex = std::clamp(m_config.activeGroupIndex, 0,
                                           std::max(0, static_cast<int>(def.groups.size()) - 1));
-        def.pluginHotkeys[L"clipboard_history"] = { MOD_ALT, 'V' };
         m_config = std::move(def);
 
         SetWindowTextW(m_hwnd, m_config.appTitle.c_str());
