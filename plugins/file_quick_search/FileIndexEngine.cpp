@@ -78,6 +78,24 @@ FileIndexEngine::~FileIndexEngine() {
 void FileIndexEngine::Start(const std::wstring& snapshotPath, std::function<void()> onIndexUpdated) {
     Stop();
     m_snapshotPath = snapshotPath;
+    size_t sl = snapshotPath.rfind(L'\\');
+    m_runCountPath = (sl != std::wstring::npos)
+        ? (snapshotPath.substr(0, sl + 1) + L"run_counts.bin")
+        : L"";
+
+    m_userPriorityDirs.clear();
+    auto addPrio = [&](REFKNOWNFOLDERID fid) {
+        PWSTR p = nullptr;
+        if (SUCCEEDED(SHGetKnownFolderPath(fid, 0, nullptr, &p)) && p) {
+            m_userPriorityDirs.push_back(ToLowerFast(p));
+            CoTaskMemFree(p);
+        }
+    };
+    addPrio(FOLDERID_Desktop);
+    addPrio(FOLDERID_Downloads);
+    addPrio(FOLDERID_Documents);
+    LoadRunCounts();
+
     m_onUpdated = std::move(onIndexUpdated);
     m_stopFlag.store(false);
     m_rebuildRequested.store(false);
@@ -85,6 +103,101 @@ void FileIndexEngine::Start(const std::wstring& snapshotPath, std::function<void
     if (m_watchStopEvent) ResetEvent(m_watchStopEvent);
     m_worker = std::thread(&FileIndexEngine::WorkerMain, this, true);
     m_watchThread = std::thread(&FileIndexEngine::RealtimeWatchMain, this);
+}
+
+void FileIndexEngine::RecordOpen(const std::wstring& fullPath) {
+    if (fullPath.empty()) return;
+    std::wstring key = ToLowerFast(fullPath);
+    FILETIME ft = {};
+    GetSystemTimeAsFileTime(&ft);
+    ULARGE_INTEGER li = {};
+    li.LowPart = ft.dwLowDateTime;
+    li.HighPart = ft.dwHighDateTime;
+
+    std::lock_guard<std::mutex> lk(m_runMutex);
+    auto& st = m_runCounts[key];
+    st.origPath = fullPath;
+    st.count += 1;
+    st.lastTime = li.QuadPart;
+    SaveRunCountsLocked();
+}
+
+void FileIndexEngine::SaveRunCountsLocked() const {
+    if (m_runCountPath.empty()) return;
+    std::wstring tmp = m_runCountPath + L".tmp";
+    HANDLE hFile = CreateFileW(tmp.c_str(), GENERIC_WRITE, 0, nullptr,
+                               CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (hFile == INVALID_HANDLE_VALUE) return;
+    bool ok = true;
+    auto writeRaw = [&](const void* p, DWORD bytes) {
+        if (!ok || bytes == 0) return;
+        DWORD w = 0;
+        if (!WriteFile(hFile, p, bytes, &w, nullptr) || w != bytes) ok = false;
+    };
+    uint32_t magic = 0x54435259; // "YRCT"
+    uint32_t ver = 1;
+    uint32_t cnt = static_cast<uint32_t>(m_runCounts.size());
+    writeRaw(&magic, sizeof(magic));
+    writeRaw(&ver, sizeof(ver));
+    writeRaw(&cnt, sizeof(cnt));
+    for (const auto& kv : m_runCounts) {
+        const std::wstring& pathToSave = kv.second.origPath.empty() ? kv.first : kv.second.origPath;
+        uint32_t len = static_cast<uint32_t>(pathToSave.size());
+        writeRaw(&len, sizeof(len));
+        if (len > 0) writeRaw(pathToSave.data(), len * sizeof(wchar_t));
+        writeRaw(&kv.second.count, sizeof(kv.second.count));
+        writeRaw(&kv.second.lastTime, sizeof(kv.second.lastTime));
+    }
+    BOOL flushed = ok ? FlushFileBuffers(hFile) : FALSE;
+    CloseHandle(hFile);
+    if (ok && flushed) {
+        MoveFileExW(tmp.c_str(), m_runCountPath.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH);
+    } else {
+        DeleteFileW(tmp.c_str());
+    }
+}
+
+void FileIndexEngine::LoadRunCounts() {
+    std::lock_guard<std::mutex> lk(m_runMutex);
+    m_runCounts.clear();
+    if (m_runCountPath.empty()) return;
+    HANDLE hFile = CreateFileW(m_runCountPath.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr,
+                               OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (hFile == INVALID_HANDLE_VALUE) return;
+    auto readRaw = [&](void* p, DWORD bytes) -> bool {
+        if (bytes == 0) return true;
+        DWORD r = 0;
+        return ReadFile(hFile, p, bytes, &r, nullptr) && r == bytes;
+    };
+    uint32_t magic = 0, ver = 0, cnt = 0;
+    if (readRaw(&magic, sizeof(magic)) && magic == 0x54435259 &&
+        readRaw(&ver, sizeof(ver)) && ver == 1 &&
+        readRaw(&cnt, sizeof(cnt)) && cnt <= 50000) {
+        for (uint32_t i = 0; i < cnt; ++i) {
+            uint32_t len = 0;
+            if (!readRaw(&len, sizeof(len)) || len == 0 || len > 4096) break;
+            std::wstring orig(len, L'\0');
+            RunStat st;
+            if (!readRaw(&orig[0], len * sizeof(wchar_t)) ||
+                !readRaw(&st.count, sizeof(st.count)) ||
+                !readRaw(&st.lastTime, sizeof(st.lastTime))) break;
+            std::wstring key = ToLowerFast(orig);
+            st.origPath = std::move(orig);
+            m_runCounts[std::move(key)] = std::move(st);
+        }
+    }
+    CloseHandle(hFile);
+}
+
+bool FileIndexEngine::IsSystemNoiseDir(const std::wstring& dirPath) {
+    if (dirPath.size() < 3) return false;
+    std::wstring low = ToLowerFast(dirPath);
+    if (low.rfind(L"c:\\windows", 0) == 0) return true;
+    if (low.rfind(L"c:\\programdata", 0) == 0) return true;
+    if (low.rfind(L"c:\\program files", 0) == 0) return true;
+    if (low.find(L"\\appdata\\") != std::wstring::npos) return true;
+    if (low.find(L"\\$recycle.bin") != std::wstring::npos) return true;
+    return false;
 }
 
 void FileIndexEngine::Stop() {
@@ -985,6 +1098,101 @@ void FileIndexEngine::Search(const std::wstring& rawQuery,
     size_t effectiveMax = q.empty() ? std::min<size_t>(maxResults, 300) : maxResults;
     outHits.reserve(std::min<size_t>(effectiveMax, 512));
 
+    // 拷贝一份高频打开次数表（表很小，微秒级）
+    std::unordered_map<std::wstring, RunStat> runSnap;
+    {
+        std::lock_guard<std::mutex> rlk(m_runMutex);
+        runSnap = m_runCounts;
+    }
+
+    // 空查询：对齐 Everything 体验 —— 第 1 梯队放打开过的常用文件（按 RunCount/最近使用降序），
+    // 第 2 梯队优先展示桌面/下载/文档及非系统盘文件，自动过滤 Windows/ProgramData/AppData 噪声
+    if (q.empty()) {
+        std::vector<std::pair<std::wstring, RunStat>> sortedRuns(runSnap.begin(), runSnap.end());
+        std::sort(sortedRuns.begin(), sortedRuns.end(), [](const auto& a, const auto& b) {
+            if (a.second.count != b.second.count) return a.second.count > b.second.count;
+            return a.second.lastTime > b.second.lastTime;
+        });
+
+        std::unordered_map<std::wstring, bool> addedKeys;
+        for (const auto& kv : sortedRuns) {
+            if (outHits.size() >= effectiveMax) break;
+            const std::wstring& origFull = kv.second.origPath.empty() ? kv.first : kv.second.origPath;
+            DWORD attrs = GetFileAttributesW(origFull.c_str());
+            if (attrs == INVALID_FILE_ATTRIBUTES) continue;
+            bool isDir = (attrs & FILE_ATTRIBUTE_DIRECTORY) != 0;
+            size_t sl = origFull.rfind(L'\\');
+            if (sl == std::wstring::npos || sl + 1 >= origFull.size()) continue;
+            std::wstring dir = (sl == 2 && origFull[1] == L':') ? origFull.substr(0, 3) : origFull.substr(0, sl);
+            std::wstring name = origFull.substr(sl + 1);
+            FileCategory cat = isDir ? FileCategory::Other : ClassifyExtension(name.c_str(), name.size());
+            if (filter == FilterMode::FileOnly && isDir) continue;
+            if (filter == FilterMode::FolderOnly && !isDir) continue;
+            if (filter == FilterMode::Document && (isDir || cat != FileCategory::Document)) continue;
+            if (filter == FilterMode::Image && (isDir || cat != FileCategory::Image)) continue;
+            if (filter == FilterMode::Video && (isDir || cat != FileCategory::Video)) continue;
+            if (filter == FilterMode::Archive && (isDir || cat != FileCategory::Archive)) continue;
+            if (filter == FilterMode::Program && (isDir || cat != FileCategory::Program)) continue;
+
+            SearchHit hit;
+            hit.name = std::move(name);
+            hit.dirPath = std::move(dir);
+            hit.fullPath = origFull;
+            hit.isDir = isDir;
+            hit.category = cat;
+            hit.score = 10000 + static_cast<int>(std::min<uint32_t>(kv.second.count, 5000));
+            addedKeys[kv.first] = true;
+            outHits.push_back(std::move(hit));
+        }
+
+        // 预计算每个目录是否为个人高频目录或非系统噪声目录
+        std::vector<uint8_t> dirPrio(m_data.dirs.size(), 0); // 2=桌面/下载/文档, 1=普通非系统目录, 0=系统噪声
+        for (size_t di = 0; di < m_data.dirs.size(); ++di) {
+            const auto& d = m_data.dirs[di];
+            if (IsSystemNoiseDir(d)) continue;
+            std::wstring low = ToLowerFast(d);
+            bool isUserDir = false;
+            for (const auto& up : m_userPriorityDirs) {
+                if (low.rfind(up, 0) == 0) { isUserDir = true; break; }
+            }
+            dirPrio[di] = isUserDir ? 2 : 1;
+        }
+
+        // 先收桌面/下载/文档（prio==2），再收非系统盘普通目录（prio==1）
+        for (uint8_t pass = 2; pass >= 1 && outHits.size() < effectiveMax; --pass) {
+            for (size_t i = 0; i < total && outHits.size() < effectiveMax; ++i) {
+                const Entry& e = m_data.entries[i];
+                if (e.IsDeleted() || e.dirIdx >= dirPrio.size() || dirPrio[e.dirIdx] != pass) continue;
+                bool isDir = e.IsDir();
+                FileCategory cat = e.Category();
+                if (filter == FilterMode::FileOnly && isDir) continue;
+                if (filter == FilterMode::FolderOnly && !isDir) continue;
+                if (filter == FilterMode::Document && (isDir || cat != FileCategory::Document)) continue;
+                if (filter == FilterMode::Image && (isDir || cat != FileCategory::Image)) continue;
+                if (filter == FilterMode::Video && (isDir || cat != FileCategory::Video)) continue;
+                if (filter == FilterMode::Archive && (isDir || cat != FileCategory::Archive)) continue;
+                if (filter == FilterMode::Program && (isDir || cat != FileCategory::Program)) continue;
+
+                const wchar_t* nameRaw = m_data.namePool.data() + e.nameOffset;
+                SearchHit hit;
+                hit.entryIdx = static_cast<uint32_t>(i);
+                hit.name.assign(nameRaw, e.nameLen);
+                hit.dirPath = m_data.dirs[e.dirIdx];
+                hit.fullPath = hit.dirPath;
+                if (!hit.fullPath.empty() && hit.fullPath.back() != L'\\') hit.fullPath.push_back(L'\\');
+                hit.fullPath += hit.name;
+                if (!addedKeys.empty() && addedKeys.count(ToLowerFast(hit.fullPath))) continue;
+                hit.isDir = isDir;
+                hit.category = cat;
+                outHits.push_back(std::move(hit));
+            }
+        }
+
+        auto t1 = std::chrono::steady_clock::now();
+        outElapsedMs = std::chrono::duration<double, std::milli>(t1 - t0).count();
+        return;
+    }
+
     for (size_t i = 0; i < total; ++i) {
         if ((i & 4095u) == 0 && latestGen.load(std::memory_order_relaxed) != generation) {
             return; // 已被更新的按键输入取消
@@ -1060,7 +1268,14 @@ void FileIndexEngine::Search(const std::wstring& rawQuery,
         hit.fullPath += hit.name;
         hit.isDir = isDir;
         hit.category = cat;
-        hit.score = score + (isDir ? 5 : 0);
+        int runBonus = 0;
+        if (!runSnap.empty()) {
+            auto rit = runSnap.find(ToLowerFast(hit.fullPath));
+            if (rit != runSnap.end()) {
+                runBonus = static_cast<int>(std::min<uint32_t>(rit->second.count * 25u, 250u));
+            }
+        }
+        hit.score = score + (isDir ? 5 : 0) + runBonus;
         outHits.push_back(std::move(hit));
 
         if (outHits.size() >= effectiveMax) break;

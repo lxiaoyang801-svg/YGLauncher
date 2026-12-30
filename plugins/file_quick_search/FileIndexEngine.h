@@ -7,6 +7,7 @@
 #include <mutex>
 #include <string>
 #include <thread>
+#include <unordered_map>
 #include <vector>
 
 namespace fqs {
@@ -77,6 +78,9 @@ public:
     // 手动触发全量重建索引
     void RebuildAsync();
 
+    // 记录文件/文件夹被打开的次数（对齐 Everything Run Count 优先排序）
+    void RecordOpen(const std::wstring& fullPath);
+
     // 毫秒级检索（线程安全，支持并发取消令牌）
     void Search(const std::wstring& rawQuery,
                 FilterMode filter,
@@ -134,19 +138,32 @@ private:
     void IndexVolumeWalk(wchar_t driveLetter, IndexData& outData);
     bool SaveSnapshot(const IndexData& data) const;
     bool LoadSnapshot(IndexData& outData) const;
+    void SaveRunCountsLocked() const;
+    void LoadRunCounts();
+
+    struct RunStat {
+        std::wstring origPath;
+        uint32_t count = 0;
+        uint64_t lastTime = 0;
+    };
 
     static FileCategory ClassifyExtension(const wchar_t* name, size_t len);
     static bool ShouldSkipDirName(const wchar_t* name);
+    static bool IsSystemNoiseDir(const std::wstring& dirPath);
     static bool WildcardMatch(const wchar_t* pat, size_t patLen, const wchar_t* str, size_t strLen);
     static std::wstring ToLowerFast(const std::wstring& s);
     static bool IsPureAsciiAlphaNum(const std::wstring& s);
     static bool HasNonAscii(const wchar_t* s, size_t len);
 
     std::wstring m_snapshotPath;
+    std::wstring m_runCountPath;
+    std::vector<std::wstring> m_userPriorityDirs; // 桌面/下载/文档路径前缀
     std::function<void()> m_onUpdated;
 
     mutable std::mutex m_dataMutex;
     IndexData m_data;
+    mutable std::mutex m_runMutex;
+    std::unordered_map<std::wstring, RunStat> m_runCounts;
 
     std::atomic<bool> m_stopFlag{ false };
     std::atomic<bool> m_isIndexing{ false };

@@ -359,6 +359,9 @@ void OpenSelectedItem(bool revealInFolder, bool runAsAdmin = false) {
     bool isDir = false;
     if (!GetSelectedItemPaths(full, dir, isDir)) return;
 
+    // 记录打开/定位次数，驱动空搜索常用文件置顶（对齐 Everything Run Count）
+    g_engine.RecordOpen(full);
+
     // 文件对话框快跳模式：按 Enter 直接跳转到打开/另存为对话框
     if (!revealInFolder && !runAsAdmin && g_targetFileDialog && IsWindow(g_targetFileDialog)) {
         if (JumpToTargetFileDialog(full)) return;
