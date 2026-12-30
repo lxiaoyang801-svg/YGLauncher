@@ -1204,10 +1204,21 @@ void MainWindow::DrawPluginBar(ID2D1HwndRenderTarget* rt, const ThemePalette& pa
 
     const auto& entries = m_plugins.Entries();
     if (m_visiblePluginIndices.empty() && m_overflowPluginIndices.empty()) {
-        D2D1_RECT_F hintRect = D2D1::RectF(12.0f, m_rcPluginBar.top, m_widthDip - 12.0f, m_rcPluginBar.bottom);
-        const wchar_t* tip = L"插件栏：可拖入 .dll / .py / .exe";
-        rt->DrawTextW(tip, static_cast<UINT32>(wcslen(tip)), m_renderer.PluginFormat(),
-                      hintRect, m_renderer.Brush(D2DRenderer::Hex(pal.textMuted)));
+        if (m_isDraggingItem && m_dragOverPluginBar) {
+            D2D1_RECT_F dropRc = D2D1::RectF(m_rcPluginBar.left + 4.0f, m_rcPluginBar.top + 3.0f,
+                                             m_rcPluginBar.right - 4.0f, m_rcPluginBar.bottom - 3.0f);
+            D2D1_ROUNDED_RECT drr = D2D1::RoundedRect(dropRc, 7.0f, 7.0f);
+            rt->FillRoundedRectangle(drr, m_renderer.Brush(D2DRenderer::Hex(pal.accent, 0.16f)));
+            rt->DrawRoundedRectangle(drr, m_renderer.Brush(D2DRenderer::Hex(pal.accent, 0.95f)), 1.6f);
+            const wchar_t* dropTip = L"+ 松开添加到插件栏";
+            rt->DrawTextW(dropTip, static_cast<UINT32>(wcslen(dropTip)), m_renderer.PluginFormat(),
+                          dropRc, m_renderer.Brush(D2DRenderer::Hex(pal.accent)));
+        } else {
+            D2D1_RECT_F hintRect = D2D1::RectF(12.0f, m_rcPluginBar.top, m_widthDip - 12.0f, m_rcPluginBar.bottom);
+            const wchar_t* tip = L"插件栏：可拖入程序、系统功能或 .dll / .py";
+            rt->DrawTextW(tip, static_cast<UINT32>(wcslen(tip)), m_renderer.PluginFormat(),
+                          hintRect, m_renderer.Brush(D2DRenderer::Hex(pal.textMuted)));
+        }
         return;
     }
 
@@ -1275,6 +1286,18 @@ void MainWindow::DrawPluginBar(ID2D1HwndRenderTarget* rt, const ThemePalette& pa
         rt->DrawLine(D2D1::Point2F(cx + 0.6f, cy - 3.6f), D2D1::Point2F(cx + 4.2f, cy), iconBrush, 1.5f);
         rt->DrawLine(D2D1::Point2F(cx + 4.2f, cy), D2D1::Point2F(cx + 0.6f, cy + 3.6f), iconBrush, 1.5f);
     }
+
+    // 拖动网格项目悬停在插件栏上方时，给出醒目的放入高亮提示
+    if (m_isDraggingItem && m_dragOverPluginBar) {
+        D2D1_RECT_F dropRc = D2D1::RectF(m_rcPluginBar.left + 4.0f, m_rcPluginBar.top + 3.0f,
+                                         m_rcPluginBar.right - 4.0f, m_rcPluginBar.bottom - 3.0f);
+        D2D1_ROUNDED_RECT drr = D2D1::RoundedRect(dropRc, 7.0f, 7.0f);
+        rt->FillRoundedRectangle(drr, m_renderer.Brush(D2DRenderer::Hex(pal.accent, 0.16f)));
+        rt->DrawRoundedRectangle(drr, m_renderer.Brush(D2DRenderer::Hex(pal.accent, 0.95f)), 1.6f);
+        const wchar_t* dropTip = L"+ 松开添加到插件栏";
+        rt->DrawTextW(dropTip, static_cast<UINT32>(wcslen(dropTip)), m_renderer.PluginFormat(),
+                      dropRc, m_renderer.Brush(D2DRenderer::Hex(pal.accent)));
+    }
 }
 
 void MainWindow::SwitchActiveGroup(int groupIndex) {
@@ -1303,18 +1326,23 @@ void MainWindow::OnMouseMove(float xDip, float yDip) {
         return;
     }
 
-    // 项目拖动排序检测（仅在 ManualDrag + 非搜索态生效）
-    if (m_pressItemIdx >= 0 && m_config.sortMode == SortMode::ManualDrag && m_searchQuery.empty()) {
+    // 项目拖动检测：支持网格内拖动排序（ManualDrag 且非搜索态）以及拖入底部插件栏添加
+    if (m_pressItemIdx >= 0) {
         float dist = std::hypot(xDip - m_pressStartX, yDip - m_pressStartY);
         if (!m_isDraggingItem && dist >= 6.0f) {
             m_isDraggingItem = true;
             SetCapture(m_hwnd);
         }
         if (m_isDraggingItem) {
-            HitResult hit = HitTestDip(xDip, yDip);
-            int target = (hit.zone == HitZone::GridItem) ? hit.index : -1;
-            if (target != m_dragTargetIdx) {
+            bool overPlugin = (m_rcPluginBar.bottom > m_rcPluginBar.top && yDip >= m_rcPluginBar.top);
+            int target = -1;
+            if (!overPlugin && m_config.sortMode == SortMode::ManualDrag && m_searchQuery.empty()) {
+                HitResult hit = HitTestDip(xDip, yDip);
+                target = (hit.zone == HitZone::GridItem) ? hit.index : -1;
+            }
+            if (target != m_dragTargetIdx || overPlugin != m_dragOverPluginBar) {
                 m_dragTargetIdx = target;
+                m_dragOverPluginBar = overPlugin;
                 InvalidateRect(m_hwnd, nullptr, FALSE);
             }
             return;
@@ -1367,6 +1395,7 @@ void MainWindow::OnLButtonDown(float xDip, float yDip) {
         m_pressStartY = yDip;
         m_isDraggingItem = false;
         m_dragTargetIdx = -1;
+        m_dragOverPluginBar = false;
         InvalidateRect(m_hwnd, nullptr, FALSE);
     }
 }
@@ -1380,6 +1409,16 @@ void MainWindow::OnLButtonUp(float xDip, float yDip) {
 
     if (m_isDraggingItem) {
         ReleaseCapture();
+        if (m_dragOverPluginBar && m_pressItemIdx >= 0 &&
+            m_pressItemIdx < static_cast<int>(m_visibleItems.size())) {
+            VisibleItemRef ref = m_visibleItems[m_pressItemIdx];
+            m_isDraggingItem = false;
+            m_pressItemIdx = -1;
+            m_dragTargetIdx = -1;
+            m_dragOverPluginBar = false;
+            PinLaunchItemToPluginBar(ref);
+            return;
+        }
         if (m_pressItemIdx >= 0 && m_dragTargetIdx >= 0 && m_pressItemIdx != m_dragTargetIdx &&
             m_pressItemIdx < static_cast<int>(m_visibleItems.size()) &&
             m_dragTargetIdx < static_cast<int>(m_visibleItems.size())) {
@@ -1400,6 +1439,7 @@ void MainWindow::OnLButtonUp(float xDip, float yDip) {
         m_isDraggingItem = false;
         m_pressItemIdx = -1;
         m_dragTargetIdx = -1;
+        m_dragOverPluginBar = false;
         InvalidateRect(m_hwnd, nullptr, FALSE);
         return;
     }
@@ -2811,6 +2851,71 @@ void MainWindow::AddFilesToCurrentGroup(const std::vector<std::wstring>& paths) 
     RecalculateLayout();
     ScheduleSaveConfig();
     InvalidateRect(m_hwnd, nullptr, FALSE);
+}
+
+void MainWindow::PinLaunchItemToPluginBar(const VisibleItemRef& ref) {
+    if (ref.groupIndex < 0 || ref.groupIndex >= static_cast<int>(m_config.groups.size())) return;
+    const auto& items = m_config.groups[ref.groupIndex].items;
+    if (ref.itemIndex < 0 || ref.itemIndex >= static_cast<int>(items.size())) return;
+    const LaunchItem& item = items[ref.itemIndex];
+
+    // 优先使用实际存在的 rawPath（保留 .lnk 图标与参数），否则使用 targetPath（支持系统功能 yg-action: / 网址 / 命令行）
+    std::wstring plugTarget;
+    if (!item.rawPath.empty() && ShellHelper::PathExists(item.rawPath) && item.arguments.empty()) {
+        plugTarget = item.rawPath;
+    } else {
+        plugTarget = !item.targetPath.empty() ? item.targetPath : item.rawPath;
+        if (!item.arguments.empty() && !ShellHelper::IsSystemActionPath(plugTarget) && !ShellHelper::IsUrlPath(plugTarget)) {
+            if (plugTarget.find(L' ') != std::wstring::npos && plugTarget.front() != L'"') {
+                plugTarget = L"\"" + plugTarget + L"\" " + item.arguments;
+            } else {
+                plugTarget += L" " + item.arguments;
+            }
+        }
+    }
+    if (plugTarget.empty()) return;
+
+    // 自动移出禁用/暂停名单并去重加入 customPluginPaths
+    m_config.disabledPluginPaths.erase(
+        std::remove_if(m_config.disabledPluginPaths.begin(), m_config.disabledPluginPaths.end(), [&](const std::wstring& dp) {
+            return _wcsicmp(dp.c_str(), plugTarget.c_str()) == 0;
+        }),
+        m_config.disabledPluginPaths.end());
+    m_config.pausedPluginPaths.erase(
+        std::remove_if(m_config.pausedPluginPaths.begin(), m_config.pausedPluginPaths.end(), [&](const std::wstring& pp) {
+            return _wcsicmp(pp.c_str(), plugTarget.c_str()) == 0;
+        }),
+        m_config.pausedPluginPaths.end());
+
+    bool exists = false;
+    for (const auto& old : m_config.customPluginPaths) {
+        if (_wcsicmp(old.c_str(), plugTarget.c_str()) == 0) { exists = true; break; }
+    }
+    if (!exists) {
+        m_config.customPluginPaths.push_back(plugTarget);
+    }
+
+    // 同步项目名称与图标缓存（拷贝独立图标副本，避免后续删除网格项时影响插件栏图标）
+    auto& meta = m_config.pluginCustomMeta[plugTarget];
+    if (meta.customName.empty() && !item.name.empty()) {
+        meta.customName = item.name;
+    }
+    meta.hiddenInBar = false;
+    if (meta.customIconPath.empty()) {
+        std::wstring srcPng = IconCache::GetIconPngPath(item.id);
+        if (ShellHelper::PathExists(srcPng)) {
+            std::wstring plugPng = IconCache::GetIconPngPath(m_config.nextId++);
+            if (CopyFileW(srcPng.c_str(), plugPng.c_str(), FALSE)) {
+                meta.customIconPath = plugPng;
+            }
+        }
+    }
+
+    m_plugins.ScanAndLoadAll(m_config.customPluginPaths, m_config.disabledPluginPaths, m_config.pausedPluginPaths);
+    RecalculateLayout();
+    ScheduleSaveConfig();
+    InvalidateRect(m_hwnd, nullptr, FALSE);
+    m_settingsWindow.RefreshView();
 }
 
 void MainWindow::AddCustomPlugins(const std::vector<std::wstring>& paths) {

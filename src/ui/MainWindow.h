@@ -119,6 +119,7 @@ private:
     void CheckCurrentGroupMissingStatus();
     void AddFilesToCurrentGroup(const std::vector<std::wstring>& paths);
     void AddCustomPlugins(const std::vector<std::wstring>& paths);
+    void PinLaunchItemToPluginBar(const VisibleItemRef& ref);
     void FetchFaviconAsync(uint64_t itemId, const std::wstring& url);
     void SwitchActiveGroup(int groupIndex);
     void ScheduleSaveConfig();
@@ -213,6 +214,7 @@ private:
     float m_pressStartY = 0.0f;
     bool m_isDraggingItem = false;
     int m_dragTargetIdx = -1;
+    bool m_dragOverPluginBar = false;
     int m_pendingHoverGroupIdx = -1;
 
     // 贴边与全屏隐藏状态

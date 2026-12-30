@@ -569,17 +569,23 @@ void PluginManager::ScanAndLoadAll(const std::vector<std::wstring>& customPaths,
     }
 
     auto tryAdd = [&](const std::wstring& path, bool custom) {
-        if (path.empty() || !ShellHelper::PathExists(path)) return;
+        if (path.empty()) return;
+        bool diskExists = ShellHelper::PathExists(path);
+        bool isVirtualOrCmd = custom && (ShellHelper::IsSystemActionPath(path) ||
+                                         ShellHelper::IsUrlPath(path) ||
+                                         !ShellHelper::ResolveCommandExecutable(path).empty() ||
+                                         path.find(L' ') != std::wstring::npos);
+        if (!diskExists && !isVirtualOrCmd) return;
         std::wstring normKey = NormalizePathKey(path);
         if (disabledSet.count(normKey)) return;
 
-        DWORD attr = GetFileAttributesW(path.c_str());
+        DWORD attr = diskExists ? GetFileAttributesW(path.c_str()) : INVALID_FILE_ATTRIBUTES;
         bool isDir = (attr != INVALID_FILE_ATTRIBUTES && (attr & FILE_ATTRIBUTE_DIRECTORY) != 0);
-        std::wstring ext = isDir ? L"" : ShellHelper::GetExtensionLower(path);
+        std::wstring ext = (diskExists && !isDir) ? ShellHelper::GetExtensionLower(path) : L"";
         PluginType type;
-        if (!isDir && ext == L".dll") type = PluginType::Dll;
-        else if (!isDir && (ext == L".py" || ext == L".pyw")) type = PluginType::Python;
-        else if (custom || (!isDir && (ext == L".exe" || ext == L".bat" || ext == L".cmd" || ext == L".lnk"))) type = PluginType::Exe;
+        if (diskExists && !isDir && ext == L".dll") type = PluginType::Dll;
+        else if (diskExists && !isDir && (ext == L".py" || ext == L".pyw")) type = PluginType::Python;
+        else if (custom || (diskExists && !isDir && (ext == L".exe" || ext == L".bat" || ext == L".cmd" || ext == L".lnk"))) type = PluginType::Exe;
         else return;
 
         if (seen.insert(normKey).second) {
@@ -854,7 +860,12 @@ void PluginManager::TriggerPlugin(size_t index, HWND hostHwnd, RECT anchorRectSc
     } else if (entry.type == PluginType::Python) {
         LaunchPythonScript(entry.filePath);
     } else {
-        ShellHelper::ExecuteFile(entry.filePath, L"", L"", hostHwnd);
+        // 统一走 ShellHelper::Launch，原生支持程序/文件/文件夹/网址/命令行及 yg-action 系统功能（如音量加减）
+        LaunchItem tmp;
+        tmp.rawPath = entry.filePath;
+        tmp.targetPath = entry.filePath;
+        tmp.name = entry.name;
+        ShellHelper::Launch(tmp, false, hostHwnd);
     }
 }
 
