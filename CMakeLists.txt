@@ -75,6 +75,9 @@ add_subdirectory(plugins/clipboard_history)
 # 内置文件快搜 DLL 插件（NTFS MFT / 目录缓存双引擎）
 add_subdirectory(plugins/file_quick_search)
 
+# 内置一键桌面整理 DLL 插件（同盘收纳箱 + 坐标还原 + bakdesk 归档）
+add_subdirectory(plugins/desktop_tidy)
+
 # 故障隔离压测插件（默认关闭，需要压测时传入 -DYG_BUILD_FAULT_TEST=ON）
 option(YG_BUILD_FAULT_TEST "Build fault isolation test plugin" OFF)
 if(YG_BUILD_FAULT_TEST)

@@ -1,0 +1,879 @@
+// YGLauncher 原生 DLL 插件：一键桌面整理（方案 A：同盘隔离收纳箱 + IFolderView 坐标还原 + bakdesk 归档）
+#include "LauncherPluginAPI.h"
+
+#include <d2d1.h>
+#include <dwrite.h>
+#include <dwmapi.h>
+#include <shlobj.h>
+#include <shlwapi.h>
+#include <exdisp.h>
+#include <shobjidl.h>
+#include <wrl/client.h>
+
+#include <algorithm>
+#include <string>
+#include <unordered_map>
+#include <unordered_set>
+#include <vector>
+
+using Microsoft::WRL::ComPtr;
+
+namespace {
+
+// ==================== 全局状态 ====================
+
+SonicHostAPI g_host = {};
+std::wstring g_dataDir;
+HWND g_workerHwnd = nullptr;
+HWND g_toastHwnd = nullptr;
+
+bool g_isDark = false;
+uint8_t g_alpha = 255;
+UINT g_dpi = 96;
+
+std::wstring g_toastTitle;
+std::wstring g_toastDetail;
+bool g_toastIsHiddenState = false;
+
+ComPtr<ID2D1Factory> g_d2dFactory;
+ComPtr<IDWriteFactory> g_dwriteFactory;
+ComPtr<IDWriteTextFormat> g_fmtTitle;
+ComPtr<IDWriteTextFormat> g_fmtDetail;
+ComPtr<ID2D1HwndRenderTarget> g_rt;
+ComPtr<ID2D1SolidColorBrush> g_brush;
+
+constexpr UINT_PTR kTimerToastClose = 301;
+constexpr UINT_PTR kTimerRestorePos = 302;
+constexpr UINT_PTR kTimerIdleTrim   = 303;
+
+struct IconPosItem {
+    std::wstring name;
+    int x = 0;
+    int y = 0;
+};
+
+struct TidyState {
+    bool isHidden = false;
+    std::wstring desktopDir;
+    std::wstring vaultDir;
+    std::vector<std::wstring> movedItems;
+    std::vector<std::wstring> skippedItems;
+    std::vector<IconPosItem> iconPositions;
+};
+
+std::vector<IconPosItem> g_pendingRestorePositions;
+
+// ==================== 基础工具函数 ====================
+
+float DipToPx(float dip) { return dip * static_cast<float>(g_dpi) / 96.0f; }
+
+UINT QueryDpiForHwnd(HWND hwnd) {
+    HMODULE hUser32 = GetModuleHandleW(L"user32.dll");
+    if (hUser32) {
+        using GetDpiForWindowFn = UINT(WINAPI*)(HWND);
+        auto fn = reinterpret_cast<GetDpiForWindowFn>(GetProcAddress(hUser32, "GetDpiForWindow"));
+        if (fn && hwnd) {
+            UINT d = fn(hwnd);
+            if (d >= 96) return d;
+        }
+    }
+    return 96;
+}
+
+std::wstring ToLowerW(std::wstring s) {
+    for (auto& ch : s) {
+        if (ch >= L'A' && ch <= L'Z') ch = static_cast<wchar_t>(ch - L'A' + L'a');
+    }
+    return s;
+}
+
+std::string WideToUtf8(const std::wstring& w) {
+    if (w.empty()) return {};
+    int sz = WideCharToMultiByte(CP_UTF8, 0, w.data(), static_cast<int>(w.size()), nullptr, 0, nullptr, nullptr);
+    if (sz <= 0) return {};
+    std::string out(static_cast<size_t>(sz), '\0');
+    WideCharToMultiByte(CP_UTF8, 0, w.data(), static_cast<int>(w.size()), &out[0], sz, nullptr, nullptr);
+    return out;
+}
+
+std::wstring Utf8ToWide(const std::string& s) {
+    if (s.empty()) return {};
+    int sz = MultiByteToWideChar(CP_UTF8, 0, s.data(), static_cast<int>(s.size()), nullptr, 0);
+    if (sz <= 0) return {};
+    std::wstring out(static_cast<size_t>(sz), L'\0');
+    MultiByteToWideChar(CP_UTF8, 0, s.data(), static_cast<int>(s.size()), &out[0], sz);
+    return out;
+}
+
+std::wstring JoinPath(const std::wstring& dir, const std::wstring& name) {
+    if (dir.empty()) return name;
+    if (dir.back() == L'\\' || dir.back() == L'/') return dir + name;
+    return dir + L"\\" + name;
+}
+
+bool PathExistsW(const std::wstring& p) {
+    return GetFileAttributesW(p.c_str()) != INVALID_FILE_ATTRIBUTES;
+}
+
+bool IsIgnoredSystemDesktopFile(const std::wstring& name) {
+    return name == L"." || name == L".." || _wcsicmp(name.c_str(), L"desktop.ini") == 0;
+}
+
+std::wstring GetDesktopDir() {
+    PWSTR p = nullptr;
+    if (SUCCEEDED(SHGetKnownFolderPath(FOLDERID_Desktop, 0, nullptr, &p)) && p) {
+        std::wstring res(p);
+        CoTaskMemFree(p);
+        return res;
+    }
+    return {};
+}
+
+// 在桌面同卷选取隐藏收纳目录，确保 MoveFileExW 100% 走同盘零拷贝原子移动
+std::wstring ResolveSameVolumeVaultDir(const std::wstring& desktopDir) {
+    wchar_t deskDrive = (desktopDir.size() >= 2 && desktopDir[1] == L':')
+                            ? static_cast<wchar_t>(towupper(desktopDir[0]))
+                            : L'\0';
+
+    // 优先使用 %LOCALAPPDATA%\YGLauncher\DesktopVault（若与桌面同盘）
+    PWSTR localApp = nullptr;
+    if (SUCCEEDED(SHGetKnownFolderPath(FOLDERID_LocalAppData, 0, nullptr, &localApp)) && localApp) {
+        std::wstring base(localApp);
+        CoTaskMemFree(localApp);
+        wchar_t appDrive = (base.size() >= 2 && base[1] == L':')
+                               ? static_cast<wchar_t>(towupper(base[0]))
+                               : L'\0';
+        if (deskDrive != L'\0' && appDrive == deskDrive) {
+            std::wstring ygDir = JoinPath(base, L"YGLauncher");
+            CreateDirectoryW(ygDir.c_str(), nullptr);
+            return JoinPath(ygDir, L"DesktopVault");
+        }
+    }
+
+    // 桌面被重定向到其他盘（如 D:\Desktop）时，在桌面父目录建隐藏收纳目录保证同卷
+    size_t slash = desktopDir.find_last_of(L"\\/");
+    if (slash != std::wstring::npos && slash > 2) {
+        return JoinPath(desktopDir.substr(0, slash), L".yg_desktop_vault");
+    }
+    if (deskDrive != L'\0') {
+        std::wstring root;
+        root.push_back(deskDrive);
+        root += L":\\.yg_desktop_vault";
+        return root;
+    }
+    return JoinPath(g_dataDir, L"DesktopVault");
+}
+
+std::wstring GetStateFilePath() {
+    return JoinPath(g_dataDir, L"desktop_tidy_state.dat");
+}
+
+// ==================== 状态文件原子持久化（断电/重启可恢复） ====================
+
+bool SaveState(const TidyState& st) {
+    std::string buf;
+    buf.reserve(4096);
+    auto appendLine = [&](const char* tag, const std::wstring& val) {
+        buf += tag;
+        buf.push_back('\t');
+        buf += WideToUtf8(val);
+        buf.push_back('\n');
+    };
+    buf += st.isHidden ? "HIDDEN\t1\n" : "HIDDEN\t0\n";
+    appendLine("DESKTOP", st.desktopDir);
+    appendLine("VAULT", st.vaultDir);
+    for (const auto& m : st.movedItems) appendLine("MOVED", m);
+    for (const auto& s : st.skippedItems) appendLine("SKIPPED", s);
+    for (const auto& p : st.iconPositions) {
+        buf += "POS\t" + std::to_string(p.x) + "\t" + std::to_string(p.y) + "\t" + WideToUtf8(p.name) + "\n";
+    }
+
+    std::wstring path = GetStateFilePath();
+    std::wstring tmpPath = path + L".tmp";
+    HANDLE hFile = CreateFileW(tmpPath.c_str(), GENERIC_WRITE, 0, nullptr,
+                               CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (hFile == INVALID_HANDLE_VALUE) return false;
+    DWORD written = 0;
+    BOOL ok = WriteFile(hFile, buf.data(), static_cast<DWORD>(buf.size()), &written, nullptr) &&
+              written == static_cast<DWORD>(buf.size());
+    BOOL flushed = ok ? FlushFileBuffers(hFile) : FALSE;
+    CloseHandle(hFile);
+    if (!ok || !flushed) {
+        DeleteFileW(tmpPath.c_str());
+        return false;
+    }
+    return MoveFileExW(tmpPath.c_str(), path.c_str(),
+                       MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH) != FALSE;
+}
+
+bool LoadState(TidyState& out) {
+    out = {};
+    HANDLE hFile = CreateFileW(GetStateFilePath().c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr,
+                               OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (hFile == INVALID_HANDLE_VALUE) return false;
+
+    LARGE_INTEGER sz = {};
+    if (!GetFileSizeEx(hFile, &sz) || sz.QuadPart <= 0 || sz.QuadPart > 8 * 1024 * 1024) {
+        CloseHandle(hFile);
+        return false;
+    }
+    std::string raw(static_cast<size_t>(sz.QuadPart), '\0');
+    DWORD read = 0;
+    BOOL ok = ReadFile(hFile, &raw[0], static_cast<DWORD>(raw.size()), &read, nullptr);
+    CloseHandle(hFile);
+    if (!ok || read == 0) return false;
+    raw.resize(read);
+
+    size_t pos = 0;
+    while (pos < raw.size()) {
+        size_t nl = raw.find('\n', pos);
+        if (nl == std::string::npos) nl = raw.size();
+        std::string line = raw.substr(pos, nl - pos);
+        pos = nl + 1;
+        if (!line.empty() && line.back() == '\r') line.pop_back();
+        if (line.empty()) continue;
+
+        size_t t1 = line.find('\t');
+        if (t1 == std::string::npos) continue;
+        std::string tag = line.substr(0, t1);
+        std::string rest = line.substr(t1 + 1);
+
+        if (tag == "HIDDEN") {
+            out.isHidden = (rest == "1");
+        } else if (tag == "DESKTOP") {
+            out.desktopDir = Utf8ToWide(rest);
+        } else if (tag == "VAULT") {
+            out.vaultDir = Utf8ToWide(rest);
+        } else if (tag == "MOVED") {
+            out.movedItems.push_back(Utf8ToWide(rest));
+        } else if (tag == "SKIPPED") {
+            out.skippedItems.push_back(Utf8ToWide(rest));
+        } else if (tag == "POS") {
+            size_t t2 = rest.find('\t');
+            size_t t3 = (t2 == std::string::npos) ? std::string::npos : rest.find('\t', t2 + 1);
+            if (t2 != std::string::npos && t3 != std::string::npos) {
+                IconPosItem item;
+                item.x = std::atoi(rest.substr(0, t2).c_str());
+                item.y = std::atoi(rest.substr(t2 + 1, t3 - t2 - 1).c_str());
+                item.name = Utf8ToWide(rest.substr(t3 + 1));
+                if (!item.name.empty()) out.iconPositions.push_back(std::move(item));
+            }
+        }
+    }
+    return true;
+}
+
+// ==================== IFolderView 桌面图标坐标保存与还原 ====================
+
+bool AcquireDesktopFolderView(ComPtr<IFolderView>& outView, ComPtr<IShellFolder>& outFolder) {
+    ComPtr<IShellWindows> shellWindows;
+    if (FAILED(CoCreateInstance(CLSID_ShellWindows, nullptr, CLSCTX_LOCAL_SERVER,
+                                IID_PPV_ARGS(&shellWindows)))) {
+        return false;
+    }
+
+    VARIANT vtEmpty = {};
+    VariantInit(&vtEmpty);
+    long hwnd = 0;
+    ComPtr<IDispatch> disp;
+    if (FAILED(shellWindows->FindWindowSW(&vtEmpty, &vtEmpty, SWC_DESKTOP, &hwnd,
+                                          SWFO_NEEDDISPATCH, &disp)) || !disp) {
+        return false;
+    }
+
+    ComPtr<IServiceProvider> sp;
+    if (FAILED(disp.As(&sp))) return false;
+
+    ComPtr<IShellBrowser> browser;
+    if (FAILED(sp->QueryService(SID_STopLevelBrowser, IID_PPV_ARGS(&browser)))) return false;
+
+    ComPtr<IShellView> shellView;
+    if (FAILED(browser->QueryActiveShellView(&shellView))) return false;
+
+    if (FAILED(shellView.As(&outView))) return false;
+    if (FAILED(outView->GetFolder(IID_PPV_ARGS(&outFolder)))) return false;
+    return true;
+}
+
+std::wstring GetPidlFileName(IShellFolder* folder, PCUITEMID_CHILD pidl) {
+    STRRET str = {};
+    if (FAILED(folder->GetDisplayNameOf(pidl, SHGDN_INFOLDER | SHGDN_FORPARSING, &str))) {
+        return {};
+    }
+    PWSTR buf = nullptr;
+    if (FAILED(StrRetToStrW(&str, pidl, &buf)) || !buf) return {};
+    std::wstring name(buf);
+    CoTaskMemFree(buf);
+    return name;
+}
+
+std::vector<IconPosItem> CaptureDesktopIconPositions() {
+    std::vector<IconPosItem> result;
+    ComPtr<IFolderView> view;
+    ComPtr<IShellFolder> folder;
+    if (!AcquireDesktopFolderView(view, folder)) return result;
+
+    ComPtr<IEnumIDList> enumerator;
+    if (FAILED(view->Items(SVGIO_ALLVIEW, IID_PPV_ARGS(&enumerator))) || !enumerator) return result;
+
+    PITEMID_CHILD pidl = nullptr;
+    ULONG fetched = 0;
+    while (enumerator->Next(1, &pidl, &fetched) == S_OK && fetched == 1) {
+        POINT pt = {};
+        if (SUCCEEDED(view->GetItemPosition(pidl, &pt))) {
+            std::wstring name = GetPidlFileName(folder.Get(), pidl);
+            if (!name.empty()) {
+                result.push_back({ std::move(name), pt.x, pt.y });
+            }
+        }
+        CoTaskMemFree(pidl);
+        pidl = nullptr;
+    }
+    return result;
+}
+
+void RestoreDesktopIconPositions(const std::vector<IconPosItem>& saved) {
+    if (saved.empty()) return;
+    ComPtr<IFolderView> view;
+    ComPtr<IShellFolder> folder;
+    if (!AcquireDesktopFolderView(view, folder)) return;
+
+    std::unordered_map<std::wstring, POINT> posMap;
+    posMap.reserve(saved.size());
+    for (const auto& it : saved) {
+        posMap[ToLowerW(it.name)] = { it.x, it.y };
+    }
+
+    ComPtr<IEnumIDList> enumerator;
+    if (FAILED(view->Items(SVGIO_ALLVIEW, IID_PPV_ARGS(&enumerator))) || !enumerator) return;
+
+    std::vector<PITEMID_CHILD> pidls;
+    std::vector<POINT> pts;
+    PITEMID_CHILD pidl = nullptr;
+    ULONG fetched = 0;
+    while (enumerator->Next(1, &pidl, &fetched) == S_OK && fetched == 1) {
+        std::wstring name = GetPidlFileName(folder.Get(), pidl);
+        auto it = posMap.find(ToLowerW(name));
+        if (it != posMap.end()) {
+            pidls.push_back(pidl);
+            pts.push_back(it->second);
+        } else {
+            CoTaskMemFree(pidl);
+        }
+        pidl = nullptr;
+    }
+
+    if (!pidls.empty()) {
+        std::vector<PCUITEMID_CHILD> constPidls(pidls.begin(), pidls.end());
+        view->SelectAndPositionItems(static_cast<UINT>(constPidls.size()),
+                                     constPidls.data(), pts.data(), SVSI_POSITIONITEM);
+    }
+    for (auto* p : pidls) CoTaskMemFree(p);
+}
+
+// ==================== 目录枚举与归档文件夹命名 ====================
+
+std::vector<std::wstring> ListDirEntries(const std::wstring& dir) {
+    std::vector<std::wstring> out;
+    WIN32_FIND_DATAW fd = {};
+    HANDLE hFind = FindFirstFileW(JoinPath(dir, L"*").c_str(), &fd);
+    if (hFind == INVALID_HANDLE_VALUE) return out;
+    do {
+        std::wstring name(fd.cFileName);
+        if (!IsIgnoredSystemDesktopFile(name)) {
+            out.push_back(std::move(name));
+        }
+    } while (FindNextFileW(hFind, &fd));
+    FindClose(hFind);
+    return out;
+}
+
+std::wstring CreateUniqueBackupFolderName(const std::wstring& desktopDir) {
+    SYSTEMTIME st = {};
+    GetLocalTime(&st);
+    wchar_t dateBuf[64] = {};
+    swprintf_s(dateBuf, L"bakdesk_%04u%02u%02u", st.wYear, st.wMonth, st.wDay);
+    std::wstring candidate(dateBuf);
+    if (!PathExistsW(JoinPath(desktopDir, candidate))) return candidate;
+
+    wchar_t timeBuf[64] = {};
+    swprintf_s(timeBuf, L"bakdesk_%04u%02u%02u_%02u%02u%02u",
+               st.wYear, st.wMonth, st.wDay, st.wHour, st.wMinute, st.wSecond);
+    candidate = timeBuf;
+    if (!PathExistsW(JoinPath(desktopDir, candidate))) return candidate;
+
+    for (int seq = 2; seq < 1000; ++seq) {
+        std::wstring alt = candidate + L"_" + std::to_wstring(seq);
+        if (!PathExistsW(JoinPath(desktopDir, alt))) return alt;
+    }
+    return candidate + L"_new";
+}
+
+std::wstring MakeUniqueDestPath(const std::wstring& dir, const std::wstring& name) {
+    std::wstring dst = JoinPath(dir, name);
+    if (!PathExistsW(dst)) return dst;
+    size_t dot = name.find_last_of(L'.');
+    std::wstring stem = (dot != std::wstring::npos && dot > 0) ? name.substr(0, dot) : name;
+    std::wstring ext  = (dot != std::wstring::npos && dot > 0) ? name.substr(dot) : L"";
+    for (int i = 1; i < 1000; ++i) {
+        std::wstring alt = JoinPath(dir, stem + L"_恢复" + (i == 1 ? L"" : std::to_wstring(i)) + ext);
+        if (!PathExistsW(alt)) return alt;
+    }
+    return dst;
+}
+
+// ==================== 精美自绘 D2D 轻提示 Toast（遵守规则 10/11/13） ====================
+
+void ReleaseToastD2D() {
+    g_brush.Reset();
+    g_rt.Reset();
+}
+
+void CloseToast() {
+    if (g_toastHwnd && IsWindow(g_toastHwnd)) {
+        KillTimer(g_toastHwnd, kTimerToastClose);
+        DestroyWindow(g_toastHwnd);
+    }
+    g_toastHwnd = nullptr;
+    ReleaseToastD2D();
+    // 关窗后 30 秒空闲温和修剪工作集（规则第 13 条）
+    if (g_workerHwnd && IsWindow(g_workerHwnd)) {
+        SetTimer(g_workerHwnd, kTimerIdleTrim, 30000, nullptr);
+    }
+}
+
+void ApplyToastAppearance(HWND hwnd) {
+    if (!hwnd || !IsWindow(hwnd)) return;
+    BYTE alpha = static_cast<BYTE>(std::clamp<int>(g_alpha, 160, 255));
+    SetLayeredWindowAttributes(hwnd, 0, alpha, LWA_ALPHA);
+    InvalidateRect(hwnd, nullptr, FALSE);
+}
+
+bool EnsureToastD2D(HWND hwnd) {
+    if (g_rt) return true;
+    if (!g_d2dFactory) {
+        if (FAILED(D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, g_d2dFactory.GetAddressOf()))) return false;
+    }
+    if (!g_dwriteFactory) {
+        if (FAILED(DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED, __uuidof(IDWriteFactory),
+                                       reinterpret_cast<IUnknown**>(g_dwriteFactory.GetAddressOf())))) return false;
+    }
+    if (!g_fmtTitle) {
+        g_dwriteFactory->CreateTextFormat(L"Microsoft YaHei UI", nullptr, DWRITE_FONT_WEIGHT_SEMI_BOLD,
+                                          DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STRETCH_NORMAL,
+                                          13.5f, L"zh-cn", g_fmtTitle.GetAddressOf());
+        if (g_fmtTitle) {
+            g_fmtTitle->SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
+            g_fmtTitle->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+        }
+    }
+    if (!g_fmtDetail) {
+        g_dwriteFactory->CreateTextFormat(L"Microsoft YaHei UI", nullptr, DWRITE_FONT_WEIGHT_NORMAL,
+                                          DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STRETCH_NORMAL,
+                                          11.5f, L"zh-cn", g_fmtDetail.GetAddressOf());
+        if (g_fmtDetail) {
+            g_fmtDetail->SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
+            g_fmtDetail->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+        }
+    }
+    RECT rc = {};
+    GetClientRect(hwnd, &rc);
+    D2D1_SIZE_U sz = D2D1::SizeU(std::max<UINT32>(1, rc.right - rc.left),
+                                 std::max<UINT32>(1, rc.bottom - rc.top));
+    if (FAILED(g_d2dFactory->CreateHwndRenderTarget(
+            D2D1::RenderTargetProperties(),
+            D2D1::HwndRenderTargetProperties(hwnd, sz, D2D1_PRESENT_OPTIONS_IMMEDIATELY),
+            g_rt.GetAddressOf()))) {
+        return false;
+    }
+    g_rt->SetDpi(static_cast<float>(g_dpi), static_cast<float>(g_dpi));
+    g_rt->CreateSolidColorBrush(D2D1::ColorF(0xFFFFFF), g_brush.GetAddressOf());
+    return g_brush != nullptr;
+}
+
+void PaintToast(HWND hwnd) {
+    PAINTSTRUCT ps = {};
+    BeginPaint(hwnd, &ps);
+    if (!EnsureToastD2D(hwnd)) {
+        EndPaint(hwnd, &ps);
+        return;
+    }
+    D2D1_SIZE_F sz = g_rt->GetSize();
+    uint32_t bgHex     = g_isDark ? 0x1E222Au : 0xFFFFFFu;
+    uint32_t borderHex = g_isDark ? 0x3A4150u : 0xDCE3EEu;
+    uint32_t accentHex = g_toastIsHiddenState ? 0x3B82F6u : 0x10B981u;
+    uint32_t titleHex  = g_isDark ? 0xF3F6FCu : 0x1E293Bu;
+    uint32_t detailHex = g_isDark ? 0x9CA7B8u : 0x64748Bu;
+
+    g_rt->BeginDraw();
+    g_rt->Clear(D2D1::ColorF(bgHex));
+
+    // 左侧状态色条
+    g_brush->SetColor(D2D1::ColorF(accentHex));
+    g_rt->FillRoundedRectangle(D2D1::RoundedRect(D2D1::RectF(10.0f, 12.0f, 14.0f, sz.height - 12.0f), 2.0f, 2.0f),
+                               g_brush.Get());
+
+    // 标题与副标题
+    g_brush->SetColor(D2D1::ColorF(titleHex));
+    g_rt->DrawTextW(g_toastTitle.c_str(), static_cast<UINT32>(g_toastTitle.size()), g_fmtTitle.Get(),
+                    D2D1::RectF(24.0f, 10.0f, sz.width - 14.0f, 32.0f), g_brush.Get());
+
+    g_brush->SetColor(D2D1::ColorF(detailHex));
+    g_rt->DrawTextW(g_toastDetail.c_str(), static_cast<UINT32>(g_toastDetail.size()), g_fmtDetail.Get(),
+                    D2D1::RectF(24.0f, 32.0f, sz.width - 14.0f, sz.height - 10.0f), g_brush.Get());
+
+    // 细边框
+    g_brush->SetColor(D2D1::ColorF(borderHex));
+    g_rt->DrawRectangle(D2D1::RectF(0.5f, 0.5f, sz.width - 0.5f, sz.height - 0.5f), g_brush.Get(), 1.0f);
+
+    if (g_rt->EndDraw() == D2DERR_RECREATE_TARGET) {
+        ReleaseToastD2D();
+    }
+    EndPaint(hwnd, &ps);
+}
+
+LRESULT CALLBACK ToastWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
+    switch (msg) {
+    case WM_ERASEBKGND:
+        return 1;
+    case WM_PAINT:
+        PaintToast(hwnd);
+        return 0;
+    case WM_LBUTTONUP:
+    case WM_RBUTTONUP:
+        CloseToast();
+        return 0;
+    case WM_TIMER:
+        if (wParam == kTimerToastClose) {
+            CloseToast();
+            return 0;
+        }
+        break;
+    case WM_DPICHANGED: {
+        g_dpi = std::max<UINT>(96, HIWORD(wParam));
+        const auto* rc = reinterpret_cast<const RECT*>(lParam);
+        if (rc) {
+            SetWindowPos(hwnd, nullptr, rc->left, rc->top, rc->right - rc->left, rc->bottom - rc->top,
+                         SWP_NOZORDER | SWP_NOACTIVATE);
+        }
+        if (g_rt) {
+            RECT cr = {};
+            GetClientRect(hwnd, &cr);
+            g_rt->SetDpi(static_cast<float>(g_dpi), static_cast<float>(g_dpi));
+            g_rt->Resize(D2D1::SizeU(std::max<UINT32>(1, cr.right - cr.left),
+                                     std::max<UINT32>(1, cr.bottom - cr.top)));
+        }
+        InvalidateRect(hwnd, nullptr, FALSE);
+        return 0;
+    }
+    case SONIC_PLUGIN_MSG_APPEARANCE_CHANGED:
+        g_isDark = (wParam != 0);
+        g_alpha = static_cast<uint8_t>(std::clamp<int>(static_cast<int>(lParam), 60, 255));
+        ApplyToastAppearance(hwnd);
+        return 0;
+    case WM_DESTROY:
+        if (hwnd == g_toastHwnd) {
+            g_toastHwnd = nullptr;
+            ReleaseToastD2D();
+        }
+        return 0;
+    }
+    return DefWindowProcW(hwnd, msg, wParam, lParam);
+}
+
+void ShowToast(const std::wstring& title, const std::wstring& detail, bool isHiddenState) {
+    if (g_workerHwnd) KillTimer(g_workerHwnd, kTimerIdleTrim);
+
+    if (g_host.GetAppearance) {
+        BOOL dk = FALSE;
+        uint8_t al = 255;
+        g_host.GetAppearance(&dk, &al);
+        g_isDark = (dk != FALSE);
+        g_alpha = al;
+    }
+
+    g_toastTitle = title;
+    g_toastDetail = detail;
+    g_toastIsHiddenState = isHiddenState;
+
+    const wchar_t* kCls = L"YGDesktopTidyToastWnd";
+    WNDCLASSEXW wc = {};
+    wc.cbSize = sizeof(wc);
+    if (!GetClassInfoExW(GetModuleHandleW(nullptr), kCls, &wc)) {
+        wc.lpfnWndProc = ToastWndProc;
+        wc.hInstance = GetModuleHandleW(nullptr);
+        wc.hCursor = LoadCursorW(nullptr, IDC_ARROW);
+        wc.lpszClassName = kCls;
+        RegisterClassExW(&wc);
+    }
+
+    if (!g_toastHwnd || !IsWindow(g_toastHwnd)) {
+        g_dpi = QueryDpiForHwnd(g_host.mainHwnd);
+        RECT wa = {};
+        SystemParametersInfoW(SPI_GETWORKAREA, 0, &wa, 0);
+        int wPx = static_cast<int>(DipToPx(340.0f));
+        int hPx = static_cast<int>(DipToPx(64.0f));
+        int marginPx = static_cast<int>(DipToPx(18.0f));
+        int x = wa.right - wPx - marginPx;
+        int y = wa.bottom - hPx - marginPx;
+
+        g_toastHwnd = CreateWindowExW(
+            WS_EX_LAYERED | WS_EX_TOOLWINDOW | WS_EX_TOPMOST | WS_EX_NOACTIVATE,
+            kCls, L"桌面整理提示", WS_POPUP,
+            x, y, wPx, hPx, nullptr, nullptr, GetModuleHandleW(nullptr), nullptr);
+        if (!g_toastHwnd) return;
+
+        g_dpi = QueryDpiForHwnd(g_toastHwnd);
+        // 规则第 13 条：先以 alpha=0 预绘首帧再显示，彻底杜绝黑帧闪烁
+        SetLayeredWindowAttributes(g_toastHwnd, 0, 0, LWA_ALPHA);
+        ShowWindow(g_toastHwnd, SW_SHOWNOACTIVATE);
+        InvalidateRect(g_toastHwnd, nullptr, FALSE);
+        UpdateWindow(g_toastHwnd);
+    }
+
+    ApplyToastAppearance(g_toastHwnd);
+    InvalidateRect(g_toastHwnd, nullptr, FALSE);
+    SetTimer(g_toastHwnd, kTimerToastClose, 2800, nullptr);
+}
+
+// ==================== 核心业务：一键隐藏 / 一键恢复 ====================
+
+void DoHideDesktop() {
+    std::wstring desktopDir = GetDesktopDir();
+    if (desktopDir.empty()) {
+        ShowToast(L"桌面整理失败", L"未能定位当前用户桌面目录", false);
+        return;
+    }
+
+    std::vector<std::wstring> items = ListDirEntries(desktopDir);
+    if (items.empty()) {
+        ShowToast(L"桌面已经很干净", L"当前用户桌面上没有可收纳的文件或文件夹", false);
+        return;
+    }
+
+    // 1. 移走前通过 IFolderView 记录桌面各图标的原始坐标
+    TidyState st;
+    st.desktopDir = desktopDir;
+    st.vaultDir = ResolveSameVolumeVaultDir(desktopDir);
+    st.iconPositions = CaptureDesktopIconPositions();
+
+    CreateDirectoryW(st.vaultDir.c_str(), nullptr);
+    SetFileAttributesW(st.vaultDir.c_str(), FILE_ATTRIBUTE_HIDDEN);
+
+    // 2. 同卷秒级移入隐藏收纳箱（被占用文件安全跳过并记入 skippedItems）
+    for (const auto& name : items) {
+        std::wstring src = JoinPath(desktopDir, name);
+        std::wstring dst = MakeUniqueDestPath(st.vaultDir, name);
+        if (MoveFileExW(src.c_str(), dst.c_str(), 0)) {
+            st.movedItems.push_back(name);
+        } else {
+            st.skippedItems.push_back(name);
+        }
+    }
+
+    if (st.movedItems.empty()) {
+        RemoveDirectoryW(st.vaultDir.c_str());
+        ShowToast(L"未能隐藏桌面文件", L"桌面上的文件均正被占用，请关闭后再试", false);
+        return;
+    }
+
+    st.isHidden = true;
+    SaveState(st);
+    SHChangeNotify(SHCNE_UPDATEDIR, SHCNF_PATHW | SHCNF_FLUSH, desktopDir.c_str(), nullptr);
+
+    std::wstring detail = L"已收纳 " + std::to_wstring(st.movedItems.size()) + L" 项，再次点击即可恢复";
+    if (!st.skippedItems.empty()) {
+        detail += L"（跳过 " + std::to_wstring(st.skippedItems.size()) + L" 项占用）";
+    }
+    ShowToast(L"桌面已整理隐藏", detail, true);
+}
+
+void DoRestoreDesktop(TidyState& st) {
+    std::wstring desktopDir = !st.desktopDir.empty() ? st.desktopDir : GetDesktopDir();
+    if (desktopDir.empty() || st.vaultDir.empty()) {
+        st.isHidden = false;
+        SaveState(st);
+        ShowToast(L"桌面恢复异常", L"状态路径无效，已重置状态", false);
+        return;
+    }
+
+    // 1. 找出隐藏期间在桌面新建的文件和文件夹（排除当时因占用留在桌面的 skippedItems）
+    std::unordered_set<std::wstring> skippedSet;
+    for (const auto& s : st.skippedItems) skippedSet.insert(ToLowerW(s));
+
+    std::vector<std::wstring> curDesktopItems = ListDirEntries(desktopDir);
+    std::vector<std::wstring> newItems;
+    for (const auto& name : curDesktopItems) {
+        if (skippedSet.find(ToLowerW(name)) == skippedSet.end()) {
+            newItems.push_back(name);
+        }
+    }
+
+    // 2. 若期间有新建文件/文件夹，全部归档到恢复后的桌面 bakdesk_YYYYMMDD 文件夹中
+    std::wstring bakFolderName;
+    size_t archivedCount = 0;
+    if (!newItems.empty()) {
+        bakFolderName = CreateUniqueBackupFolderName(desktopDir);
+        std::wstring bakFolderPath = JoinPath(desktopDir, bakFolderName);
+        if (CreateDirectoryW(bakFolderPath.c_str(), nullptr)) {
+            for (const auto& name : newItems) {
+                std::wstring src = JoinPath(desktopDir, name);
+                std::wstring dst = MakeUniqueDestPath(bakFolderPath, name);
+                if (MoveFileExW(src.c_str(), dst.c_str(), 0)) {
+                    ++archivedCount;
+                }
+            }
+            if (archivedCount == 0) {
+                RemoveDirectoryW(bakFolderPath.c_str());
+                bakFolderName.clear();
+            }
+        }
+    }
+
+    // 3. 将收纳箱内所有原桌面文件/文件夹 100% 移回桌面
+    std::vector<std::wstring> vaultItems = ListDirEntries(st.vaultDir);
+    size_t restoredCount = 0;
+    for (const auto& name : vaultItems) {
+        std::wstring src = JoinPath(st.vaultDir, name);
+        std::wstring dst = MakeUniqueDestPath(desktopDir, name);
+        if (MoveFileExW(src.c_str(), dst.c_str(), 0)) {
+            ++restoredCount;
+        }
+    }
+
+    // 若收纳箱已清空则移除目录，并保存恢复状态
+    std::vector<std::wstring> remain = ListDirEntries(st.vaultDir);
+    if (remain.empty()) {
+        RemoveDirectoryW(st.vaultDir.c_str());
+        st.isHidden = false;
+        st.movedItems.clear();
+        st.skippedItems.clear();
+    } else {
+        st.movedItems = remain;
+    }
+
+    g_pendingRestorePositions = st.iconPositions;
+    if (!st.isHidden) st.iconPositions.clear();
+    SaveState(st);
+
+    SHChangeNotify(SHCNE_UPDATEDIR, SHCNF_PATHW | SHCNF_FLUSH, desktopDir.c_str(), nullptr);
+
+    // 延迟 250ms 等 Explorer 完成刷新后再通过 IFolderView 还原图标原始坐标
+    if (g_workerHwnd && IsWindow(g_workerHwnd) && !g_pendingRestorePositions.empty()) {
+        SetTimer(g_workerHwnd, kTimerRestorePos, 250, nullptr);
+    }
+
+    std::wstring detail = L"已还原 " + std::to_wstring(restoredCount) + L" 项原桌面文件";
+    if (archivedCount > 0 && !bakFolderName.empty()) {
+        detail += L" · 新增 " + std::to_wstring(archivedCount) + L" 项已归档至 " + bakFolderName;
+    }
+    ShowToast(L"桌面已恢复原状", detail, false);
+}
+
+void ToggleDesktopTidy() {
+    TidyState st;
+    bool hasState = LoadState(st);
+    if (hasState && st.isHidden) {
+        DoRestoreDesktop(st);
+    } else {
+        DoHideDesktop();
+    }
+}
+
+// ==================== 隐藏定时器窗口（坐标延迟还原 + 30 秒空闲瘦身） ====================
+
+LRESULT CALLBACK WorkerWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
+    if (msg == WM_TIMER) {
+        if (wParam == kTimerRestorePos) {
+            KillTimer(hwnd, kTimerRestorePos);
+            if (!g_pendingRestorePositions.empty()) {
+                RestoreDesktopIconPositions(g_pendingRestorePositions);
+                g_pendingRestorePositions.clear();
+            }
+            return 0;
+        }
+        if (wParam == kTimerIdleTrim) {
+            KillTimer(hwnd, kTimerIdleTrim);
+            if (!g_toastHwnd) {
+                SetProcessWorkingSetSize(GetCurrentProcess(), static_cast<SIZE_T>(-1), static_cast<SIZE_T>(-1));
+            }
+            return 0;
+        }
+    }
+    return DefWindowProcW(hwnd, msg, wParam, lParam);
+}
+
+// ==================== 插件生命周期导出接口 ====================
+
+BOOL WINAPI PluginOnLoad(const SonicHostAPI* host) {
+    if (!host) return FALSE;
+    g_host = *host;
+
+    wchar_t dirBuf[MAX_PATH] = {};
+    if (g_host.GetDataDir && g_host.GetDataDir(dirBuf, MAX_PATH) > 0) {
+        g_dataDir = dirBuf;
+    }
+
+    if (g_host.GetAppearance) {
+        BOOL dk = FALSE;
+        uint8_t al = 255;
+        g_host.GetAppearance(&dk, &al);
+        g_isDark = (dk != FALSE);
+        g_alpha = al;
+    }
+
+    const wchar_t* kWorkerCls = L"YGDesktopTidyWorkerWnd";
+    WNDCLASSEXW wc = {};
+    wc.cbSize = sizeof(wc);
+    if (!GetClassInfoExW(GetModuleHandleW(nullptr), kWorkerCls, &wc)) {
+        wc.lpfnWndProc = WorkerWndProc;
+        wc.hInstance = GetModuleHandleW(nullptr);
+        wc.lpszClassName = kWorkerCls;
+        RegisterClassExW(&wc);
+    }
+    g_workerHwnd = CreateWindowExW(0, kWorkerCls, L"", 0, 0, 0, 0, 0,
+                                   HWND_MESSAGE, nullptr, GetModuleHandleW(nullptr), nullptr);
+    return TRUE;
+}
+
+void WINAPI PluginOnUnload() {
+    CloseToast();
+    if (g_workerHwnd && IsWindow(g_workerHwnd)) {
+        KillTimer(g_workerHwnd, kTimerRestorePos);
+        KillTimer(g_workerHwnd, kTimerIdleTrim);
+        DestroyWindow(g_workerHwnd);
+    }
+    g_workerHwnd = nullptr;
+    g_pendingRestorePositions.clear();
+    ReleaseToastD2D();
+    g_fmtTitle.Reset();
+    g_fmtDetail.Reset();
+    g_dwriteFactory.Reset();
+    g_d2dFactory.Reset();
+}
+
+void WINAPI PluginOnClick(HWND /*hostHwnd*/, RECT /*anchorRect*/) {
+    ToggleDesktopTidy();
+}
+
+void WINAPI PluginOnToggle(HWND /*hostHwnd*/) {
+    ToggleDesktopTidy();
+}
+
+const SonicPluginAPI g_pluginApi = {
+    SONIC_PLUGIN_API_VERSION,
+    L"desktop_tidy",
+    L"桌面整理",
+    L"一键隐藏桌面文件，再点恢复并将期间新建文件归档至 bakdesk_日期 文件夹",
+    L"1.0.0",
+    PluginOnLoad,
+    PluginOnUnload,
+    PluginOnClick,
+    PluginOnToggle
+};
+
+} // namespace
+
+extern "C" __declspec(dllexport) const SonicPluginAPI* WINAPI SonicPlugin_GetAPI() {
+    return &g_pluginApi;
+}
