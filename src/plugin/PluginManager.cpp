@@ -805,11 +805,94 @@ bool PluginManager::UninstallPlugin(size_t index,
     return true;
 }
 
+namespace {
+
+bool IsValidRealPythonExe(const std::wstring& path) {
+    if (path.empty()) return false;
+    std::wstring low = path;
+    std::transform(low.begin(), low.end(), low.begin(), [](wchar_t c) { return static_cast<wchar_t>(towlower(c)); });
+    // 排除 Windows 微软商店 0 字节 App Execution Alias 假占位符
+    if (low.find(L"\\microsoft\\windowsapps\\") != std::wstring::npos) return false;
+    WIN32_FILE_ATTRIBUTE_DATA fad = {};
+    if (!GetFileAttributesExW(path.c_str(), GetFileExInfoStandard, &fad)) return false;
+    if (fad.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) return false;
+    return (fad.nFileSizeHigh > 0 || fad.nFileSizeLow > 0);
+}
+
+std::wstring FindRealPythonExecutable(bool preferWindowless) {
+    const wchar_t* exeName = preferWindowless ? L"pythonw.exe" : L"python.exe";
+    const wchar_t* fallbackName = L"python.exe";
+
+    auto searchInPath = [](const wchar_t* name) -> std::wstring {
+        wchar_t buf[MAX_PATH * 2] = {};
+        if (SearchPathW(nullptr, name, nullptr, _countof(buf), buf, nullptr) > 0) {
+            std::wstring p(buf);
+            if (IsValidRealPythonExe(p)) return p;
+        }
+        return L"";
+    };
+
+    std::wstring found = searchInPath(exeName);
+    if (!found.empty()) return found;
+    if (preferWindowless) {
+        found = searchInPath(fallbackName);
+        if (!found.empty()) return found;
+    }
+
+    // 探测常见 Python 安装目录
+    auto scanRoot = [&](const std::wstring& baseDir, const wchar_t* pattern) -> std::wstring {
+        WIN32_FIND_DATAW fd = {};
+        HANDLE h = FindFirstFileW((baseDir + L"\\" + pattern).c_str(), &fd);
+        if (h == INVALID_HANDLE_VALUE) return L"";
+        std::wstring best;
+        do {
+            if (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) {
+                std::wstring cand = baseDir + L"\\" + fd.cFileName + L"\\" + exeName;
+                if (IsValidRealPythonExe(cand)) { best = cand; break; }
+                if (preferWindowless) {
+                    cand = baseDir + L"\\" + fd.cFileName + L"\\" + fallbackName;
+                    if (IsValidRealPythonExe(cand)) { best = cand; break; }
+                }
+            }
+        } while (FindNextFileW(h, &fd));
+        FindClose(h);
+        return best;
+    };
+
+    wchar_t envBuf[MAX_PATH] = {};
+    if (GetEnvironmentVariableW(L"LOCALAPPDATA", envBuf, MAX_PATH) > 0) {
+        found = scanRoot(std::wstring(envBuf) + L"\\Programs\\Python", L"Python*");
+        if (!found.empty()) return found;
+    }
+    found = scanRoot(L"C:", L"Python*");
+    if (!found.empty()) return found;
+
+    if (GetEnvironmentVariableW(L"USERPROFILE", envBuf, MAX_PATH) > 0) {
+        std::wstring up(envBuf);
+        for (const wchar_t* sub : { L"\\anaconda3\\", L"\\miniconda3\\" }) {
+            std::wstring cand = up + sub + exeName;
+            if (IsValidRealPythonExe(cand)) return cand;
+        }
+    }
+    return searchInPath(L"py.exe");
+}
+
+} // namespace
+
 void PluginManager::LaunchPythonScript(const std::wstring& pyPath) {
     std::wstring workDir = ShellHelper::GetParentDir(pyPath);
     std::wstring ext = ShellHelper::GetExtensionLower(pyPath);
-    const wchar_t* runner = (ext == L".pyw") ? L"pythonw.exe" : L"python.exe";
-    std::wstring cmd = std::wstring(runner) + L" \"" + pyPath + L"\"";
+    bool isPyw = (ext == L".pyw");
+
+    std::wstring pyExe = FindRealPythonExecutable(isPyw);
+    if (pyExe.empty()) {
+        MessageBoxW(m_mainHwnd,
+                    L"未检测到本机 Python 运行环境。\n请先安装 Python（建议勾选 Add to PATH）后再运行 .py 插件脚本。",
+                    L"YG启动器", MB_OK | MB_ICONWARNING);
+        return;
+    }
+
+    std::wstring cmd = L"\"" + pyExe + L"\" \"" + pyPath + L"\"";
 
     SetEnvironmentVariableW(L"YG_DATA_DIR", ShellHelper::GetDataDir().c_str());
     SetEnvironmentVariableW(L"YG_PLUGIN_DIR", ShellHelper::GetPluginsDir().c_str());
@@ -820,8 +903,10 @@ void PluginManager::LaunchPythonScript(const std::wstring& pyPath) {
     std::vector<wchar_t> cmdBuf(cmd.begin(), cmd.end());
     cmdBuf.push_back(L'\0');
 
-    if (CreateProcessW(nullptr, cmdBuf.data(), nullptr, nullptr, FALSE,
-                       CREATE_NO_WINDOW, nullptr,
+    // .py 正常弹出可见控制台（跑完自动关闭）；.pyw 无控制台直接运行 GUI
+    DWORD createFlags = isPyw ? 0 : CREATE_NEW_CONSOLE;
+    if (CreateProcessW(pyExe.c_str(), cmdBuf.data(), nullptr, nullptr, FALSE,
+                       createFlags, nullptr,
                        workDir.empty() ? nullptr : workDir.c_str(), &si, &pi)) {
         CloseHandle(pi.hThread);
         CloseHandle(pi.hProcess);
