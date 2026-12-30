@@ -8,6 +8,7 @@
 #include <shlwapi.h>
 #include <exdisp.h>
 #include <shobjidl.h>
+#include <shellapi.h>
 #include <wrl/client.h>
 
 #include <algorithm>
@@ -52,12 +53,21 @@ struct IconPosItem {
     int y = 0;
 };
 
+struct SysIconOrigState {
+    std::wstring clsid;
+    int origValue = -1; // -1 表示原注册表中无此键值
+};
+
 struct TidyState {
     bool isHidden = false;
     std::wstring desktopDir;
     std::wstring vaultDir;
+    std::wstring publicDesktopDir;
+    std::wstring publicVaultDir;
     std::vector<std::wstring> movedItems;
     std::vector<std::wstring> skippedItems;
+    std::vector<std::wstring> publicSkippedItems;
+    std::vector<SysIconOrigState> sysIconStates;
     std::vector<IconPosItem> iconPositions;
 };
 
@@ -129,6 +139,145 @@ std::wstring GetDesktopDir() {
     return {};
 }
 
+std::wstring GetPublicDesktopDir() {
+    PWSTR p = nullptr;
+    if (SUCCEEDED(SHGetKnownFolderPath(FOLDERID_PublicDesktop, 0, nullptr, &p)) && p) {
+        std::wstring res(p);
+        CoTaskMemFree(p);
+        return res;
+    }
+    return {};
+}
+
+std::wstring ResolvePublicVaultDir(const std::wstring& publicDesktopDir) {
+    size_t slash = publicDesktopDir.find_last_of(L"\\/");
+    if (slash != std::wstring::npos && slash > 2) {
+        return JoinPath(publicDesktopDir.substr(0, slash), L".yg_desktop_public_vault");
+    }
+    return L"C:\\Users\\Public\\.yg_desktop_public_vault";
+}
+
+bool IsCurrentProcessElevated() {
+    HANDLE hToken = nullptr;
+    if (!OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &hToken)) return false;
+    TOKEN_ELEVATION elev = {};
+    DWORD len = 0;
+    bool elevated = GetTokenInformation(hToken, TokenElevation, &elev, sizeof(elev), &len) &&
+                    (elev.TokenIsElevated != 0);
+    CloseHandle(hToken);
+    return elevated;
+}
+
+std::wstring GetSelfExePath() {
+    wchar_t buf[MAX_PATH] = {};
+    DWORD n = GetModuleFileNameW(nullptr, buf, MAX_PATH);
+    return (n > 0 && n < MAX_PATH) ? std::wstring(buf, n) : std::wstring();
+}
+
+// 触发短命提权辅助进程（YGLauncher.exe --tidy-public-*），无黑框且等待完成
+bool RunElevatedSelfHelper(const std::wstring& args) {
+    std::wstring exe = GetSelfExePath();
+    if (exe.empty()) return false;
+    SHELLEXECUTEINFOW sei = {};
+    sei.cbSize = sizeof(sei);
+    sei.fMask = SEE_MASK_NOCLOSEPROCESS | SEE_MASK_NOASYNC;
+    sei.lpVerb = L"runas";
+    sei.lpFile = exe.c_str();
+    sei.lpParameters = args.c_str();
+    sei.nShow = SW_HIDE;
+    if (!ShellExecuteExW(&sei)) {
+        return false; // 用户取消 UAC 或执行失败
+    }
+    if (sei.hProcess) {
+        WaitForSingleObject(sei.hProcess, 15000);
+        DWORD exitCode = 1;
+        GetExitCodeProcess(sei.hProcess, &exitCode);
+        CloseHandle(sei.hProcess);
+        return exitCode == 0;
+    }
+    return true;
+}
+
+// ==================== 系统虚拟图标（此电脑/回收站/控制面板/网络/用户文件） ====================
+
+constexpr const wchar_t* kHideSysIconsRegPath =
+    L"Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\HideDesktopIcons\\NewStartPanel";
+
+const wchar_t* kSystemDesktopIconClsids[] = {
+    L"{20D04FE0-3AEA-1069-A2D8-08002B30309D}", // 此电脑
+    L"{645FF040-5081-101B-9F08-00AA002F954E}", // 回收站
+    L"{5399E694-6CE5-4D6C-8FCE-1D8870FDCBA0}", // 控制面板
+    L"{59031a47-3f72-44a7-89c5-5595fe6b30ee}", // 用户文件
+    L"{F02C1A0D-BE21-4350-88B0-7367FC96EF3C}", // 网络
+};
+
+void HideSystemDesktopIcons(std::vector<SysIconOrigState>& outOrig) {
+    outOrig.clear();
+    HKEY hKey = nullptr;
+    if (RegCreateKeyExW(HKEY_CURRENT_USER, kHideSysIconsRegPath, 0, nullptr, 0,
+                        KEY_READ | KEY_WRITE, nullptr, &hKey, nullptr) != ERROR_SUCCESS) {
+        return;
+    }
+    DWORD one = 1;
+    for (const wchar_t* clsid : kSystemDesktopIconClsids) {
+        SysIconOrigState rec;
+        rec.clsid = clsid;
+        DWORD val = 0, type = 0, cb = sizeof(val);
+        if (RegQueryValueExW(hKey, clsid, nullptr, &type, reinterpret_cast<LPBYTE>(&val), &cb) == ERROR_SUCCESS &&
+            type == REG_DWORD) {
+            rec.origValue = static_cast<int>(val);
+        } else {
+            rec.origValue = -1;
+        }
+        outOrig.push_back(std::move(rec));
+        RegSetValueExW(hKey, clsid, 0, REG_DWORD, reinterpret_cast<const BYTE*>(&one), sizeof(one));
+    }
+    RegCloseKey(hKey);
+}
+
+void RestoreSystemDesktopIcons(const std::vector<SysIconOrigState>& origStates) {
+    if (origStates.empty()) return;
+    HKEY hKey = nullptr;
+    if (RegOpenKeyExW(HKEY_CURRENT_USER, kHideSysIconsRegPath, 0, KEY_WRITE, &hKey) != ERROR_SUCCESS) {
+        return;
+    }
+    for (const auto& rec : origStates) {
+        if (rec.origValue < 0) {
+            RegDeleteValueW(hKey, rec.clsid.c_str());
+        } else {
+            DWORD v = static_cast<DWORD>(rec.origValue);
+            RegSetValueExW(hKey, rec.clsid.c_str(), 0, REG_DWORD, reinterpret_cast<const BYTE*>(&v), sizeof(v));
+        }
+    }
+    RegCloseKey(hKey);
+}
+
+// 即时刷新桌面视图（使系统虚拟图标与公共桌面快捷方式瞬间生效）
+void RefreshDesktopView(const std::wstring& desktopDir, const std::wstring& publicDesktopDir) {
+    if (!desktopDir.empty()) {
+        SHChangeNotify(SHCNE_UPDATEDIR, SHCNF_PATHW | SHCNF_FLUSH, desktopDir.c_str(), nullptr);
+    }
+    if (!publicDesktopDir.empty()) {
+        SHChangeNotify(SHCNE_UPDATEDIR, SHCNF_PATHW | SHCNF_FLUSH, publicDesktopDir.c_str(), nullptr);
+    }
+    HWND hDefView = nullptr;
+    HWND hProgman = FindWindowW(L"Progman", nullptr);
+    if (hProgman) {
+        hDefView = FindWindowExW(hProgman, nullptr, L"SHELLDLL_DefView", nullptr);
+    }
+    if (!hDefView) {
+        HWND hWorker = nullptr;
+        while ((hWorker = FindWindowExW(nullptr, hWorker, L"WorkerW", nullptr)) != nullptr) {
+            hDefView = FindWindowExW(hWorker, nullptr, L"SHELLDLL_DefView", nullptr);
+            if (hDefView) break;
+        }
+    }
+    if (hDefView) {
+        // 0x7103 = Explorer 桌面视图 F5 刷新命令，瞬间同步注册表隐藏/显示系统图标
+        PostMessageW(hDefView, WM_COMMAND, 0x7103, 0);
+    }
+}
+
 // 在桌面同卷选取隐藏收纳目录，确保 MoveFileExW 100% 走同盘零拷贝原子移动
 std::wstring ResolveSameVolumeVaultDir(const std::wstring& desktopDir) {
     wchar_t deskDrive = (desktopDir.size() >= 2 && desktopDir[1] == L':')
@@ -182,8 +331,14 @@ bool SaveState(const TidyState& st) {
     buf += st.isHidden ? "HIDDEN\t1\n" : "HIDDEN\t0\n";
     appendLine("DESKTOP", st.desktopDir);
     appendLine("VAULT", st.vaultDir);
+    if (!st.publicDesktopDir.empty()) appendLine("PUBDESKTOP", st.publicDesktopDir);
+    if (!st.publicVaultDir.empty()) appendLine("PUBVAULT", st.publicVaultDir);
     for (const auto& m : st.movedItems) appendLine("MOVED", m);
     for (const auto& s : st.skippedItems) appendLine("SKIPPED", s);
+    for (const auto& s : st.publicSkippedItems) appendLine("PUBSKIP", s);
+    for (const auto& si : st.sysIconStates) {
+        buf += "SYSICON\t" + std::to_string(si.origValue) + "\t" + WideToUtf8(si.clsid) + "\n";
+    }
     for (const auto& p : st.iconPositions) {
         buf += "POS\t" + std::to_string(p.x) + "\t" + std::to_string(p.y) + "\t" + WideToUtf8(p.name) + "\n";
     }
@@ -244,10 +399,24 @@ bool LoadState(TidyState& out) {
             out.desktopDir = Utf8ToWide(rest);
         } else if (tag == "VAULT") {
             out.vaultDir = Utf8ToWide(rest);
+        } else if (tag == "PUBDESKTOP") {
+            out.publicDesktopDir = Utf8ToWide(rest);
+        } else if (tag == "PUBVAULT") {
+            out.publicVaultDir = Utf8ToWide(rest);
         } else if (tag == "MOVED") {
             out.movedItems.push_back(Utf8ToWide(rest));
         } else if (tag == "SKIPPED") {
             out.skippedItems.push_back(Utf8ToWide(rest));
+        } else if (tag == "PUBSKIP") {
+            out.publicSkippedItems.push_back(Utf8ToWide(rest));
+        } else if (tag == "SYSICON") {
+            size_t t2 = rest.find('\t');
+            if (t2 != std::string::npos) {
+                SysIconOrigState rec;
+                rec.origValue = std::atoi(rest.substr(0, t2).c_str());
+                rec.clsid = Utf8ToWide(rest.substr(t2 + 1));
+                if (!rec.clsid.empty()) out.sysIconStates.push_back(std::move(rec));
+            }
         } else if (tag == "POS") {
             size_t t2 = rest.find('\t');
             size_t t3 = (t2 == std::string::npos) ? std::string::npos : rest.find('\t', t2 + 1);
@@ -611,7 +780,7 @@ void ShowToast(const std::wstring& title, const std::wstring& detail, bool isHid
         g_dpi = QueryDpiForHwnd(g_host.mainHwnd);
         RECT wa = {};
         SystemParametersInfoW(SPI_GETWORKAREA, 0, &wa, 0);
-        int wPx = static_cast<int>(DipToPx(340.0f));
+        int wPx = static_cast<int>(DipToPx(400.0f));
         int hPx = static_cast<int>(DipToPx(64.0f));
         int marginPx = static_cast<int>(DipToPx(18.0f));
         int x = wa.right - wPx - marginPx;
@@ -640,49 +809,82 @@ void ShowToast(const std::wstring& title, const std::wstring& detail, bool isHid
 
 void DoHideDesktop() {
     std::wstring desktopDir = GetDesktopDir();
+    std::wstring publicDesktopDir = GetPublicDesktopDir();
     if (desktopDir.empty()) {
         ShowToast(L"桌面整理失败", L"未能定位当前用户桌面目录", false);
         return;
     }
 
-    std::vector<std::wstring> items = ListDirEntries(desktopDir);
-    if (items.empty()) {
-        ShowToast(L"桌面已经很干净", L"当前用户桌面上没有可收纳的文件或文件夹", false);
-        return;
-    }
+    std::vector<std::wstring> userItems = ListDirEntries(desktopDir);
+    std::vector<std::wstring> pubItems = publicDesktopDir.empty() ? std::vector<std::wstring>{} : ListDirEntries(publicDesktopDir);
 
-    // 1. 移走前通过 IFolderView 记录桌面各图标的原始坐标
+    // 1. 移走前通过 IFolderView 记录桌面各图标（含个人/公共/系统图标）的原始坐标
     TidyState st;
     st.desktopDir = desktopDir;
     st.vaultDir = ResolveSameVolumeVaultDir(desktopDir);
+    st.publicDesktopDir = publicDesktopDir;
+    st.publicVaultDir = publicDesktopDir.empty() ? L"" : ResolvePublicVaultDir(publicDesktopDir);
     st.iconPositions = CaptureDesktopIconPositions();
 
-    CreateDirectoryW(st.vaultDir.c_str(), nullptr);
-    SetFileAttributesW(st.vaultDir.c_str(), FILE_ATTRIBUTE_HIDDEN);
-
-    // 2. 同卷秒级移入隐藏收纳箱（被占用文件安全跳过并记入 skippedItems）
-    for (const auto& name : items) {
-        std::wstring src = JoinPath(desktopDir, name);
-        std::wstring dst = MakeUniqueDestPath(st.vaultDir, name);
-        if (MoveFileExW(src.c_str(), dst.c_str(), 0)) {
-            st.movedItems.push_back(name);
-        } else {
-            st.skippedItems.push_back(name);
+    // 2. 同卷秒级移入个人桌面收纳箱
+    if (!userItems.empty()) {
+        CreateDirectoryW(st.vaultDir.c_str(), nullptr);
+        SetFileAttributesW(st.vaultDir.c_str(), FILE_ATTRIBUTE_HIDDEN);
+        for (const auto& name : userItems) {
+            std::wstring src = JoinPath(desktopDir, name);
+            std::wstring dst = MakeUniqueDestPath(st.vaultDir, name);
+            if (MoveFileExW(src.c_str(), dst.c_str(), 0)) {
+                st.movedItems.push_back(name);
+            } else {
+                st.skippedItems.push_back(name);
+            }
+        }
+        if (st.movedItems.empty()) {
+            RemoveDirectoryW(st.vaultDir.c_str());
         }
     }
 
-    if (st.movedItems.empty()) {
-        RemoveDirectoryW(st.vaultDir.c_str());
-        ShowToast(L"未能隐藏桌面文件", L"桌面上的文件均正被占用，请关闭后再试", false);
-        return;
+    // 3. 收纳公共桌面快捷方式（管理员直接秒移；普通权限弹一次 UAC 调用内置辅助模式完成）
+    size_t pubMovedCount = 0;
+    bool pubUacDenied = false;
+    if (!pubItems.empty() && !st.publicVaultDir.empty()) {
+        if (IsCurrentProcessElevated()) {
+            CreateDirectoryW(st.publicVaultDir.c_str(), nullptr);
+            SetFileAttributesW(st.publicVaultDir.c_str(), FILE_ATTRIBUTE_HIDDEN);
+            for (const auto& name : pubItems) {
+                std::wstring src = JoinPath(publicDesktopDir, name);
+                std::wstring dst = MakeUniqueDestPath(st.publicVaultDir, name);
+                if (MoveFileExW(src.c_str(), dst.c_str(), 0)) {
+                    ++pubMovedCount;
+                } else {
+                    st.publicSkippedItems.push_back(name);
+                }
+            }
+            if (pubMovedCount == 0) RemoveDirectoryW(st.publicVaultDir.c_str());
+        } else {
+            std::wstring args = L"--tidy-public-hide \"" + publicDesktopDir + L"\" \"" + st.publicVaultDir + L"\"";
+            if (RunElevatedSelfHelper(args)) {
+                pubMovedCount = ListDirEntries(st.publicVaultDir).size();
+                st.publicSkippedItems = ListDirEntries(publicDesktopDir);
+            } else {
+                pubUacDenied = true;
+                st.publicSkippedItems = pubItems;
+            }
+        }
     }
+
+    // 4. 隐藏系统虚拟图标（此电脑 / 回收站 / 控制面板 / 用户文件 / 网络，无需管理员权限）
+    HideSystemDesktopIcons(st.sysIconStates);
 
     st.isHidden = true;
     SaveState(st);
-    SHChangeNotify(SHCNE_UPDATEDIR, SHCNF_PATHW | SHCNF_FLUSH, desktopDir.c_str(), nullptr);
+    RefreshDesktopView(desktopDir, publicDesktopDir);
 
-    std::wstring detail = L"已收纳 " + std::to_wstring(st.movedItems.size()) + L" 项，再次点击即可恢复";
-    if (!st.skippedItems.empty()) {
+    size_t totalMoved = st.movedItems.size() + pubMovedCount;
+    std::wstring detail = L"已隐藏 " + std::to_wstring(totalMoved) + L" 项文件及系统图标，再次点击恢复";
+    if (pubUacDenied) {
+        detail = L"个人桌面与系统图标已隐藏（公共桌面已取消授权）";
+    } else if (!st.skippedItems.empty()) {
         detail += L"（跳过 " + std::to_wstring(st.skippedItems.size()) + L" 项占用）";
     }
     ShowToast(L"桌面已整理隐藏", detail, true);
@@ -690,14 +892,17 @@ void DoHideDesktop() {
 
 void DoRestoreDesktop(TidyState& st) {
     std::wstring desktopDir = !st.desktopDir.empty() ? st.desktopDir : GetDesktopDir();
+    std::wstring publicDesktopDir = !st.publicDesktopDir.empty() ? st.publicDesktopDir : GetPublicDesktopDir();
     if (desktopDir.empty() || st.vaultDir.empty()) {
+        RestoreSystemDesktopIcons(st.sysIconStates);
         st.isHidden = false;
         SaveState(st);
+        RefreshDesktopView(desktopDir, publicDesktopDir);
         ShowToast(L"桌面恢复异常", L"状态路径无效，已重置状态", false);
         return;
     }
 
-    // 1. 找出隐藏期间在桌面新建的文件和文件夹（排除当时因占用留在桌面的 skippedItems）
+    // 1. 找出隐藏期间在个人桌面新建的文件和文件夹（排除当时因占用留在桌面的 skippedItems）
     std::unordered_set<std::wstring> skippedSet;
     for (const auto& s : st.skippedItems) skippedSet.insert(ToLowerW(s));
 
@@ -709,13 +914,25 @@ void DoRestoreDesktop(TidyState& st) {
         }
     }
 
-    // 2. 若期间有新建文件/文件夹，全部归档到恢复后的桌面 bakdesk_YYYYMMDD 文件夹中
+    // 检查隐藏期间公共桌面是否有新增文件/快捷方式
+    std::unordered_set<std::wstring> pubSkippedSet;
+    for (const auto& s : st.publicSkippedItems) pubSkippedSet.insert(ToLowerW(s));
+    std::vector<std::wstring> curPubItems = publicDesktopDir.empty() ? std::vector<std::wstring>{} : ListDirEntries(publicDesktopDir);
+    std::vector<std::wstring> newPubItems;
+    for (const auto& name : curPubItems) {
+        if (pubSkippedSet.find(ToLowerW(name)) == pubSkippedSet.end()) {
+            newPubItems.push_back(name);
+        }
+    }
+
+    // 2. 若期间有新建内容（个人或公共桌面），准备 bakdesk_YYYYMMDD 归档目录并移入个人桌面新增项
     std::wstring bakFolderName;
+    std::wstring bakFolderPath;
     size_t archivedCount = 0;
-    if (!newItems.empty()) {
+    if (!newItems.empty() || !newPubItems.empty()) {
         bakFolderName = CreateUniqueBackupFolderName(desktopDir);
-        std::wstring bakFolderPath = JoinPath(desktopDir, bakFolderName);
-        if (CreateDirectoryW(bakFolderPath.c_str(), nullptr)) {
+        bakFolderPath = JoinPath(desktopDir, bakFolderName);
+        if (!newItems.empty() && CreateDirectoryW(bakFolderPath.c_str(), nullptr)) {
             for (const auto& name : newItems) {
                 std::wstring src = JoinPath(desktopDir, name);
                 std::wstring dst = MakeUniqueDestPath(bakFolderPath, name);
@@ -723,14 +940,10 @@ void DoRestoreDesktop(TidyState& st) {
                     ++archivedCount;
                 }
             }
-            if (archivedCount == 0) {
-                RemoveDirectoryW(bakFolderPath.c_str());
-                bakFolderName.clear();
-            }
         }
     }
 
-    // 3. 将收纳箱内所有原桌面文件/文件夹 100% 移回桌面
+    // 3. 将个人桌面收纳箱内所有原文件/文件夹 100% 移回桌面
     std::vector<std::wstring> vaultItems = ListDirEntries(st.vaultDir);
     size_t restoredCount = 0;
     for (const auto& name : vaultItems) {
@@ -740,31 +953,105 @@ void DoRestoreDesktop(TidyState& st) {
             ++restoredCount;
         }
     }
-
-    // 若收纳箱已清空则移除目录，并保存恢复状态
-    std::vector<std::wstring> remain = ListDirEntries(st.vaultDir);
-    if (remain.empty()) {
+    std::vector<std::wstring> remainUser = ListDirEntries(st.vaultDir);
+    if (remainUser.empty()) {
         RemoveDirectoryW(st.vaultDir.c_str());
+    }
+
+    // 4. 恢复公共桌面收纳箱（管理员直接秒移；普通权限弹一次 UAC 恢复并归档期间公共桌面新增）
+    std::vector<std::wstring> pubVaultItems = st.publicVaultDir.empty() ? std::vector<std::wstring>{} : ListDirEntries(st.publicVaultDir);
+    bool pubUacDenied = false;
+    if ((!pubVaultItems.empty() || !newPubItems.empty()) && !publicDesktopDir.empty() && !st.publicVaultDir.empty()) {
+        if (IsCurrentProcessElevated()) {
+            if (!newPubItems.empty() && !bakFolderPath.empty()) {
+                CreateDirectoryW(bakFolderPath.c_str(), nullptr);
+                for (const auto& name : newPubItems) {
+                    std::wstring src = JoinPath(publicDesktopDir, name);
+                    std::wstring dst = MakeUniqueDestPath(bakFolderPath, name);
+                    if (MoveFileExW(src.c_str(), dst.c_str(), 0)) ++archivedCount;
+                }
+            }
+            for (const auto& name : pubVaultItems) {
+                std::wstring src = JoinPath(st.publicVaultDir, name);
+                std::wstring dst = MakeUniqueDestPath(publicDesktopDir, name);
+                if (MoveFileExW(src.c_str(), dst.c_str(), 0)) ++restoredCount;
+            }
+            if (ListDirEntries(st.publicVaultDir).empty()) {
+                RemoveDirectoryW(st.publicVaultDir.c_str());
+            }
+        } else {
+            // 写临时公共跳过清单（如有），传给提权辅助进程
+            std::wstring skipFile = JoinPath(g_dataDir, L"desktop_tidy_pubskip.tmp");
+            if (!st.publicSkippedItems.empty()) {
+                std::string sbuf;
+                for (const auto& s : st.publicSkippedItems) sbuf += WideToUtf8(s) + "\n";
+                HANDLE hF = CreateFileW(skipFile.c_str(), GENERIC_WRITE, 0, nullptr,
+                                        CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+                if (hF != INVALID_HANDLE_VALUE) {
+                    DWORD w = 0;
+                    WriteFile(hF, sbuf.data(), static_cast<DWORD>(sbuf.size()), &w, nullptr);
+                    CloseHandle(hF);
+                }
+            } else {
+                DeleteFileW(skipFile.c_str());
+                skipFile.clear();
+            }
+
+            size_t beforePubVault = pubVaultItems.size();
+            size_t beforeBak = bakFolderPath.empty() ? 0 : ListDirEntries(bakFolderPath).size();
+            std::wstring bakArg = bakFolderPath.empty() ? L"-" : bakFolderPath;
+            std::wstring args = L"--tidy-public-restore \"" + publicDesktopDir + L"\" \"" +
+                                st.publicVaultDir + L"\" \"" + bakArg + L"\"";
+            if (!skipFile.empty()) args += L" \"" + skipFile + L"\"";
+
+            if (RunElevatedSelfHelper(args)) {
+                size_t afterPubVault = ListDirEntries(st.publicVaultDir).size();
+                if (beforePubVault >= afterPubVault) restoredCount += (beforePubVault - afterPubVault);
+                if (!bakFolderPath.empty()) {
+                    size_t afterBak = ListDirEntries(bakFolderPath).size();
+                    if (afterBak > beforeBak) archivedCount += (afterBak - beforeBak);
+                }
+            } else {
+                pubUacDenied = true;
+            }
+            if (!skipFile.empty()) DeleteFileW(skipFile.c_str());
+        }
+    }
+
+    if (!bakFolderPath.empty() && archivedCount == 0 && ListDirEntries(bakFolderPath).empty()) {
+        RemoveDirectoryW(bakFolderPath.c_str());
+        bakFolderName.clear();
+    }
+
+    // 5. 还原系统虚拟图标（此电脑 / 回收站 / 控制面板等）
+    RestoreSystemDesktopIcons(st.sysIconStates);
+
+    std::vector<std::wstring> remainPub = st.publicVaultDir.empty() ? std::vector<std::wstring>{} : ListDirEntries(st.publicVaultDir);
+    if (remainUser.empty() && remainPub.empty()) {
         st.isHidden = false;
         st.movedItems.clear();
         st.skippedItems.clear();
+        st.publicSkippedItems.clear();
+        st.sysIconStates.clear();
     } else {
-        st.movedItems = remain;
+        st.movedItems = remainUser;
     }
 
     g_pendingRestorePositions = st.iconPositions;
     if (!st.isHidden) st.iconPositions.clear();
     SaveState(st);
 
-    SHChangeNotify(SHCNE_UPDATEDIR, SHCNF_PATHW | SHCNF_FLUSH, desktopDir.c_str(), nullptr);
+    RefreshDesktopView(desktopDir, publicDesktopDir);
 
-    // 延迟 250ms 等 Explorer 完成刷新后再通过 IFolderView 还原图标原始坐标
+    // 延迟 300ms 等 Explorer 完成刷新后再通过 IFolderView 还原图标原始坐标
     if (g_workerHwnd && IsWindow(g_workerHwnd) && !g_pendingRestorePositions.empty()) {
-        SetTimer(g_workerHwnd, kTimerRestorePos, 250, nullptr);
+        SetTimer(g_workerHwnd, kTimerRestorePos, 300, nullptr);
     }
 
-    std::wstring detail = L"已还原 " + std::to_wstring(restoredCount) + L" 项原桌面文件";
-    if (archivedCount > 0 && !bakFolderName.empty()) {
+    std::wstring detail = L"已还原 " + std::to_wstring(restoredCount) + L" 项原桌面文件及系统图标";
+    if (pubUacDenied) {
+        detail = L"个人桌面已恢复（公共桌面取消授权，可再次点击恢复）";
+    } else if (archivedCount > 0 && !bakFolderName.empty()) {
         detail += L" · 新增 " + std::to_wstring(archivedCount) + L" 项已归档至 " + bakFolderName;
     }
     ShowToast(L"桌面已恢复原状", detail, false);

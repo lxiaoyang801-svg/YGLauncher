@@ -18,6 +18,7 @@ target_link_libraries(DesktopTidy PRIVATE
     psapi
     user32
     gdi32
+    advapi32
 )
 
 # 输出到主程序同级 plugins/ 目录，主程序启动即自动加载
