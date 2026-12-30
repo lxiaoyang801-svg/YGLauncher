@@ -554,16 +554,20 @@ void ReleaseWindowD2DResources() {
     g_previewImage.Reset();
     g_brush.Reset();
     g_rt.Reset();
+}
+
+void ReleaseWindowGdiResources() {
     if (g_editFont) { DeleteObject(g_editFont); g_editFont = nullptr; }
     if (g_editBgBrush) { DeleteObject(g_editBgBrush); g_editBgBrush = nullptr; }
 }
 
 void CloseSearchWindow() {
-    g_contentEngine.Stop();
     HWND h = g_hwnd;
+    // 先立即隐藏窗口提升关窗响应感，再安全停止后台内容搜索线程，随后销毁窗口（期间 g_origEditProc 仍有效）
+    if (h && IsWindow(h)) ShowWindow(h, SW_HIDE);
+    g_contentEngine.Stop();
     g_hwnd = nullptr;
     g_editHwnd = nullptr;
-    g_origEditProc = nullptr;
     g_targetFileDialog = nullptr;
     g_hits.clear();
     g_hits.shrink_to_fit();
@@ -571,8 +575,10 @@ void CloseSearchWindow() {
     g_previewOpen = false;
     g_previewText.clear();
     g_previewPath.clear();
-    ReleaseWindowD2DResources();
     if (h && IsWindow(h)) DestroyWindow(h);
+    g_origEditProc = nullptr;
+    ReleaseWindowD2DResources();
+    ReleaseWindowGdiResources();
     // 延迟 30 秒空闲再温和修剪工作集，确保连续开关窗口 <15ms 秒弹（规则第 13 条）
     if (g_idleHwnd && IsWindow(g_idleHwnd)) {
         SetTimer(g_idleHwnd, kTimerIdleTrim, 30000, nullptr);
@@ -1063,7 +1069,9 @@ LRESULT CALLBACK SearchEditProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
             return 0;
         }
     }
-    return CallWindowProcW(g_origEditProc, hwnd, msg, wParam, lParam);
+    return g_origEditProc
+               ? CallWindowProcW(g_origEditProc, hwnd, msg, wParam, lParam)
+               : DefWindowProcW(hwnd, msg, wParam, lParam);
 }
 
 LRESULT CALLBACK IdleWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
@@ -1457,8 +1465,8 @@ LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) 
         if (hwnd == g_hwnd) {
             g_hwnd = nullptr;
             g_editHwnd = nullptr;
-            g_origEditProc = nullptr;
             ReleaseWindowD2DResources();
+            ReleaseWindowGdiResources();
             if (g_host.SetPopupActive) g_host.SetPopupActive(FALSE);
         }
         return 0;

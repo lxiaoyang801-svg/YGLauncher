@@ -630,7 +630,10 @@ void FileIndexEngine::RealtimeWatchMain() {
                 bool touched = false;
                 size_t off = 0;
                 while (off < bytes) {
+                    if (bytes - off < offsetof(FILE_NOTIFY_INFORMATION, FileName)) break;
                     auto* info = reinterpret_cast<const FILE_NOTIFY_INFORMATION*>(s.buf.data() + off);
+                    size_t availNameBytes = (bytes - off) - offsetof(FILE_NOTIFY_INFORMATION, FileName);
+                    if (info->FileNameLength > availNameBytes) break;
                     std::wstring rel(info->FileName, info->FileNameLength / sizeof(wchar_t));
                     std::wstring full = s.baseDir;
                     if (!full.empty() && full.back() != L'\\') full.push_back(L'\\');
@@ -643,7 +646,7 @@ void FileIndexEngine::RealtimeWatchMain() {
                         ApplyIncrementalRemove(full);
                         touched = true;
                     }
-                    if (info->NextEntryOffset == 0) break;
+                    if (info->NextEntryOffset == 0 || info->NextEntryOffset > bytes - off) break;
                     off += info->NextEntryOffset;
                 }
                 if (touched && !m_stopFlag.load() && m_onUpdated) {
@@ -753,9 +756,11 @@ bool FileIndexEngine::TryIndexVolumeMft(wchar_t driveLetter, IndexData& outData)
         DWORD offset = sizeof(USN);
         while (offset + sizeof(USN_RECORD_V2) <= retBytes) {
             auto* rec = reinterpret_cast<const USN_RECORD_V2*>(buf.data() + offset);
-            if (rec->RecordLength == 0 || offset + rec->RecordLength > retBytes) break;
+            if (rec->RecordLength < sizeof(USN_RECORD_V2) || rec->RecordLength > retBytes - offset) break;
 
-            if (rec->FileNameLength > 0 && rec->FileNameLength < 512) {
+            if (rec->FileNameLength > 0 && rec->FileNameLength < 512 &&
+                rec->FileNameOffset >= offsetof(USN_RECORD_V2, FileName) &&
+                static_cast<size_t>(rec->FileNameOffset) + rec->FileNameLength <= rec->RecordLength) {
                 const wchar_t* namePtr = reinterpret_cast<const wchar_t*>(
                     reinterpret_cast<const BYTE*>(rec) + rec->FileNameOffset);
                 uint16_t nameLen = static_cast<uint16_t>(rec->FileNameLength / sizeof(wchar_t));
@@ -992,46 +997,53 @@ bool FileIndexEngine::LoadSnapshot(IndexData& outData) const {
               readU32(ver) && ver == kSnapshotVersion &&
               readU32(usedMft) && readU32(volCnt) &&
               readU32(dirCnt) && readU32(poolLen) && readU32(entryCnt);
-    if (!ok || dirCnt > 2000000 || poolLen > 64 * 1024 * 1024 || entryCnt > 5000000) {
+    if (!ok || dirCnt > 1000000 || poolLen > 32 * 1024 * 1024 || entryCnt > 3000000) {
         CloseHandle(hFile);
         return false;
     }
 
-    outData.usedMft = (usedMft != 0);
-    outData.volumeCount = volCnt;
-    outData.dirs.resize(dirCnt);
-    for (uint32_t i = 0; i < dirCnt; ++i) {
-        uint32_t len = 0;
-        if (!readU32(len) || len > 32768) { CloseHandle(hFile); return false; }
-        outData.dirs[i].resize(len);
-        if (len > 0 && !readRaw(&outData.dirs[i][0], len * sizeof(wchar_t))) {
-            CloseHandle(hFile);
-            return false;
+    try {
+        outData.usedMft = (usedMft != 0);
+        outData.volumeCount = volCnt;
+        outData.dirs.resize(dirCnt);
+        for (uint32_t i = 0; i < dirCnt; ++i) {
+            uint32_t len = 0;
+            if (!readU32(len) || len > 32768) { CloseHandle(hFile); outData = {}; return false; }
+            outData.dirs[i].resize(len);
+            if (len > 0 && !readRaw(&outData.dirs[i][0], len * sizeof(wchar_t))) {
+                CloseHandle(hFile);
+                outData = {};
+                return false;
+            }
         }
-    }
 
-    outData.namePool.resize(poolLen);
-    {
-        BYTE* p = reinterpret_cast<BYTE*>(outData.namePool.data());
-        size_t totalBytes = static_cast<size_t>(poolLen) * sizeof(wchar_t);
-        size_t off = 0;
-        while (off < totalBytes) {
-            DWORD chunk = static_cast<DWORD>(std::min<size_t>(4 * 1024 * 1024, totalBytes - off));
-            if (!readRaw(p + off, chunk)) { CloseHandle(hFile); return false; }
-            off += chunk;
+        outData.namePool.resize(poolLen);
+        {
+            BYTE* p = reinterpret_cast<BYTE*>(outData.namePool.data());
+            size_t totalBytes = static_cast<size_t>(poolLen) * sizeof(wchar_t);
+            size_t off = 0;
+            while (off < totalBytes) {
+                DWORD chunk = static_cast<DWORD>(std::min<size_t>(4 * 1024 * 1024, totalBytes - off));
+                if (!readRaw(p + off, chunk)) { CloseHandle(hFile); outData = {}; return false; }
+                off += chunk;
+            }
         }
-    }
 
-    outData.entries.resize(entryCnt);
-    {
-        BYTE* p = reinterpret_cast<BYTE*>(outData.entries.data());
-        size_t totalBytes = static_cast<size_t>(entryCnt) * sizeof(Entry);
-        size_t off = 0;
-        while (off < totalBytes) {
-            DWORD chunk = static_cast<DWORD>(std::min<size_t>(4 * 1024 * 1024, totalBytes - off));
-            if (!readRaw(p + off, chunk)) { CloseHandle(hFile); return false; }
-            off += chunk;
+        outData.entries.resize(entryCnt);
+        {
+            BYTE* p = reinterpret_cast<BYTE*>(outData.entries.data());
+            size_t totalBytes = static_cast<size_t>(entryCnt) * sizeof(Entry);
+            size_t off = 0;
+            while (off < totalBytes) {
+                DWORD chunk = static_cast<DWORD>(std::min<size_t>(4 * 1024 * 1024, totalBytes - off));
+                if (!readRaw(p + off, chunk)) { CloseHandle(hFile); outData = {}; return false; }
+                off += chunk;
+            }
         }
+    } catch (const std::bad_alloc&) {
+        CloseHandle(hFile);
+        outData = {};
+        return false;
     }
 
     CloseHandle(hFile);

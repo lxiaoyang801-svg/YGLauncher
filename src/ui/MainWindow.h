@@ -105,7 +105,7 @@ private:
     void ShowTrayMenu();
     void ShowGroupContextMenu(int groupIndex, POINT screenPt);
     void ShowGroupEmptyContextMenu(POINT screenPt);
-    void ShowItemContextMenu(const VisibleItemRef& ref, POINT screenPt);
+    void ShowItemContextMenu(VisibleItemRef ref, POINT screenPt);
     void ShowGridEmptyContextMenu(POINT screenPt);
     void ShowPluginContextMenu(int pluginIndex, POINT screenPt, HWND menuOwner = nullptr);
     void ShowPluginOverflowMenu();

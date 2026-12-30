@@ -85,6 +85,7 @@ bool WritePipeOverlapped(HANDLE hPipe, const void* data, DWORD len, DWORD timeou
             ok = GetOverlappedResult(hPipe, &ov, &written, FALSE);
         } else {
             CancelIoEx(hPipe, &ov);
+            GetOverlappedResult(hPipe, &ov, &written, TRUE);
         }
     }
     CloseHandle(ov.hEvent);
@@ -340,8 +341,9 @@ int RunPluginHostMode(HINSTANCE hInstance, int argc, LPWSTR* argv) {
     g_hostExiting = true;
     g_hostPipe = INVALID_HANDLE_VALUE;
     CancelIoEx(hPipe, nullptr);
-    CloseHandle(hPipe);
+    // 先等待读管道线程退出，再关闭管道句柄，杜绝跨线程 CloseHandle 竞争
     if (reader.joinable()) reader.join();
+    CloseHandle(hPipe);
 
     if (g_hostCtrlHwnd) DestroyWindow(g_hostCtrlHwnd);
     FreeLibrary(hMod);

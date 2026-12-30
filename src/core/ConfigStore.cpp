@@ -31,11 +31,17 @@ struct JsonVal {
     }
     int getInt(const std::string& k, int def = 0) const {
         const auto* v = get(k);
-        return (v && v->type == Number) ? static_cast<int>(v->n) : def;
+        if (!v || v->type != Number) return def;
+        if (v->n < static_cast<double>(INT_MIN)) return INT_MIN;
+        if (v->n > static_cast<double>(INT_MAX)) return INT_MAX;
+        if (!(v->n == v->n)) return def; // NaN 防护
+        return static_cast<int>(v->n);
     }
     uint64_t getU64(const std::string& k, uint64_t def = 0) const {
         const auto* v = get(k);
-        return (v && v->type == Number) ? static_cast<uint64_t>(v->n) : def;
+        if (!v || v->type != Number) return def;
+        if (!(v->n >= 0.0) || v->n > 9007199254740992.0) return def;
+        return static_cast<uint64_t>(v->n);
     }
     bool getBool(const std::string& k, bool def = false) const {
         const auto* v = get(k);
@@ -57,6 +63,14 @@ public:
 private:
     const std::string& m_text;
     size_t m_pos = 0;
+    int m_depth = 0;
+    static constexpr int kMaxDepth = 64;
+
+    struct DepthGuard {
+        int& d;
+        explicit DepthGuard(int& depth) : d(depth) { ++d; }
+        ~DepthGuard() { --d; }
+    };
 
     void skipWs() {
         while (m_pos < m_text.size()) {
@@ -67,6 +81,8 @@ private:
     }
 
     bool parseValue(JsonVal& out) {
+        if (m_depth >= kMaxDepth) return false;
+        DepthGuard guard(m_depth);
         skipWs();
         if (m_pos >= m_text.size()) return false;
         char c = m_text[m_pos];

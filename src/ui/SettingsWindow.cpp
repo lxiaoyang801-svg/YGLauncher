@@ -958,10 +958,12 @@ void SettingsWindow::HandleClick(float xDip, float yDip) {
             }
             if (c.id == kCtrlPluginEditMeta) {
                 if (m_plugins && c.param >= 0 && c.param < static_cast<int>(m_plugins->Entries().size())) {
-                    const auto& e = m_plugins->Entries()[c.param];
-                    PluginCustomMeta meta = m_config->pluginCustomMeta[e.id];
-                    if (Dialogs::EditPluginAppearance(m_hwnd, e.name, meta)) {
-                        m_config->pluginCustomMeta[e.id] = std::move(meta);
+                    // 跨模态对话框前按值拷贝字段，防止目录监听重建 m_entries 导致悬空引用
+                    std::wstring pluginId = m_plugins->Entries()[c.param].id;
+                    std::wstring pluginName = m_plugins->Entries()[c.param].name;
+                    PluginCustomMeta meta = m_config->pluginCustomMeta[pluginId];
+                    if (Dialogs::EditPluginAppearance(m_hwnd, pluginName, meta)) {
+                        m_config->pluginCustomMeta[pluginId] = std::move(meta);
                         if (m_cb.onConfigChanged) m_cb.onConfigChanged(false, true);
                         InvalidateRect(m_hwnd, nullptr, FALSE);
                     }

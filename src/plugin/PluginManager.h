@@ -122,6 +122,7 @@ private:
 
     std::atomic<bool> m_stopWatch{ false };
     HANDLE m_watchDirHandle = INVALID_HANDLE_VALUE;
+    HANDLE m_watchStopEvent = nullptr;
     std::thread m_watchThread;
 };
 

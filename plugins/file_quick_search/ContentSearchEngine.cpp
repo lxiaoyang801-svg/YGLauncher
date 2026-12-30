@@ -376,12 +376,13 @@ bool SearchOfficeFast(const std::wstring& filePath, const std::wstring& extLower
         } else if (extLower == L"pptx") {
             want = (entryName.rfind("ppt/slides/slide", 0) == 0);
         }
-        if (!want || localOff + 30 > zip.size()) continue;
-        if (ReadU32(zip.data() + localOff) != 0x04034B50u) continue;
-        uint16_t lNameLen = ReadU16(zip.data() + localOff + 26);
-        uint16_t lExtraLen = ReadU16(zip.data() + localOff + 28);
-        size_t dataOff = static_cast<size_t>(localOff) + 30 + lNameLen + lExtraLen;
-        if (dataOff + compSize > zip.size()) continue;
+        size_t off = static_cast<size_t>(localOff);
+        if (!want || off > zip.size() || zip.size() - off < 30) continue;
+        if (ReadU32(zip.data() + off) != 0x04034B50u) continue;
+        uint16_t lNameLen = ReadU16(zip.data() + off + 26);
+        uint16_t lExtraLen = ReadU16(zip.data() + off + 28);
+        size_t dataOff = off + 30 + static_cast<size_t>(lNameLen) + static_cast<size_t>(lExtraLen);
+        if (dataOff > zip.size() || static_cast<size_t>(compSize) > zip.size() - dataOff) continue;
 
         std::string xml;
         if (method == 0) {

@@ -2028,8 +2028,11 @@ void MainWindow::ShowGroupContextMenu(int groupIndex, POINT screenPt) {
     }
 }
 
-void MainWindow::ShowItemContextMenu(const VisibleItemRef& ref, POINT screenPt) {
-    auto& item = m_config.groups[ref.groupIndex].items[ref.itemIndex];
+void MainWindow::ShowItemContextMenu(VisibleItemRef ref, POINT screenPt) {
+    if (ref.groupIndex < 0 || ref.groupIndex >= static_cast<int>(m_config.groups.size())) return;
+    if (ref.itemIndex < 0 || ref.itemIndex >= static_cast<int>(m_config.groups[ref.groupIndex].items.size())) return;
+    uint64_t targetItemId = m_config.groups[ref.groupIndex].items[ref.itemIndex].id;
+
     m_menuActive = true;
     HMENU hMenu = CreatePopupMenu();
     AppendMenuW(hMenu, MF_STRING, 401, L"打开");
@@ -2065,6 +2068,24 @@ void MainWindow::ShowItemContextMenu(const VisibleItemRef& ref, POINT screenPt) 
     m_menuActive = false;
 
     if (m_searchOpen) ToggleSearchBox(false);
+    if (cmd == 0) return;
+
+    // 菜单模态期间配置/布局可能变化，按 itemId 重新定位最新分组与索引，杜绝悬空引用
+    int curGi = -1, curIi = -1;
+    for (size_t gi = 0; gi < m_config.groups.size() && curGi < 0; ++gi) {
+        const auto& items = m_config.groups[gi].items;
+        for (size_t ii = 0; ii < items.size(); ++ii) {
+            if (items[ii].id == targetItemId) {
+                curGi = static_cast<int>(gi);
+                curIi = static_cast<int>(ii);
+                break;
+            }
+        }
+    }
+    if (curGi < 0 || curIi < 0) return;
+    ref.groupIndex = curGi;
+    ref.itemIndex = curIi;
+    auto& item = m_config.groups[ref.groupIndex].items[ref.itemIndex];
 
     if (cmd == 401) {
         LaunchItemRef(ref, false);

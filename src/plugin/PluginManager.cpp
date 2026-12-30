@@ -126,6 +126,7 @@ bool PluginManager::SendPipeCommand(LoadedDll& dll, const std::string& cmd) {
                 ok = GetOverlappedResult(dll.hPipe, &ov, &written, FALSE);
             } else {
                 CancelIoEx(dll.hPipe, &ov);
+                GetOverlappedResult(dll.hPipe, &ov, &written, TRUE);
                 ok = FALSE;
             }
         }
@@ -272,6 +273,8 @@ bool PluginManager::LaunchOutOfProcessHost(size_t index, const std::wstring& sha
                     connected = (GetOverlappedResult(hPipe, &connOv, &dummy, FALSE) == TRUE);
                 } else {
                     CancelIoEx(hPipe, &connOv);
+                    DWORD dummy = 0;
+                    GetOverlappedResult(hPipe, &connOv, &dummy, TRUE);
                 }
             }
         }
@@ -301,6 +304,7 @@ bool PluginManager::LaunchOutOfProcessHost(size_t index, const std::wstring& sha
                     ok = GetOverlappedResult(hPipe, &rdOv, &read, FALSE);
                 } else {
                     CancelIoEx(hPipe, &rdOv);
+                    GetOverlappedResult(hPipe, &rdOv, &read, TRUE);
                 }
             }
             if (rdOv.hEvent) CloseHandle(rdOv.hEvent);
@@ -483,6 +487,7 @@ void PluginManager::CheckPluginHealth() {
                     ok = GetOverlappedResult(st.hPipe, &rdOv, &read, FALSE);
                 } else {
                     CancelIoEx(st.hPipe, &rdOv);
+                    GetOverlappedResult(st.hPipe, &rdOv, &read, TRUE);
                 }
             }
             if (rdOv.hEvent) CloseHandle(rdOv.hEvent);
@@ -898,39 +903,72 @@ void PluginManager::StartDirectoryWatcher() {
         FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
         nullptr,
         OPEN_EXISTING,
-        FILE_FLAG_BACKUP_SEMANTICS,
+        FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OVERLAPPED,
         nullptr);
 
     if (m_watchDirHandle == INVALID_HANDLE_VALUE) return;
 
+    m_watchStopEvent = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+    if (!m_watchStopEvent) {
+        CloseHandle(m_watchDirHandle);
+        m_watchDirHandle = INVALID_HANDLE_VALUE;
+        return;
+    }
+
     m_watchThread = std::thread([this]() {
+        HANDLE hIoEvent = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+        if (!hIoEvent) return;
         BYTE buffer[4096];
-        DWORD bytesReturned = 0;
         while (!m_stopWatch) {
+            OVERLAPPED ov = {};
+            ov.hEvent = hIoEvent;
+            ResetEvent(hIoEvent);
             BOOL ok = ReadDirectoryChangesW(
                 m_watchDirHandle, buffer, sizeof(buffer), FALSE,
                 FILE_NOTIFY_CHANGE_FILE_NAME | FILE_NOTIFY_CHANGE_LAST_WRITE | FILE_NOTIFY_CHANGE_SIZE,
-                &bytesReturned, nullptr, nullptr);
-            if (!ok || m_stopWatch) break;
+                nullptr, &ov, nullptr);
+            if (!ok && GetLastError() != ERROR_IO_PENDING) break;
+
+            HANDLE waits[2] = { m_watchStopEvent, hIoEvent };
+            DWORD wr = WaitForMultipleObjects(2, waits, FALSE, INFINITE);
+            if (wr != WAIT_OBJECT_0 + 1 || m_stopWatch) {
+                CancelIoEx(m_watchDirHandle, &ov);
+                DWORD dummy = 0;
+                GetOverlappedResult(m_watchDirHandle, &ov, &dummy, TRUE);
+                break;
+            }
+            DWORD bytesReturned = 0;
+            if (!GetOverlappedResult(m_watchDirHandle, &ov, &bytesReturned, FALSE)) break;
             if (bytesReturned > 0 && m_mainHwnd && IsWindow(m_mainHwnd)) {
-                Sleep(300);
+                if (WaitForSingleObject(m_watchStopEvent, 300) == WAIT_OBJECT_0) break;
                 if (!m_stopWatch && IsWindow(m_mainHwnd)) {
                     PostMessageW(m_mainHwnd, kMsgPluginsChanged, 0, 0);
                 }
             }
         }
+        CloseHandle(hIoEvent);
     });
 }
 
 void PluginManager::StopDirectoryWatcher() {
     m_stopWatch = true;
+    if (m_watchStopEvent) {
+        SetEvent(m_watchStopEvent);
+    }
     if (m_watchDirHandle != INVALID_HANDLE_VALUE) {
         CancelIoEx(m_watchDirHandle, nullptr);
+    }
+    // 必须先等待监听线程彻底退出，再关闭目录句柄与事件句柄，杜绝句柄竞争
+    if (m_watchThread.joinable()) {
+        m_watchThread.join();
+    }
+    if (m_watchDirHandle != INVALID_HANDLE_VALUE) {
         CloseHandle(m_watchDirHandle);
         m_watchDirHandle = INVALID_HANDLE_VALUE;
     }
-    if (m_watchThread.joinable()) {
-        m_watchThread.join();
+    if (m_watchStopEvent) {
+        CloseHandle(m_watchStopEvent);
+        m_watchStopEvent = nullptr;
     }
 }
 

@@ -585,6 +585,9 @@ void RebuildFiltered() {
     if (g_selectedRow >= static_cast<int>(g_filteredIndices.size())) {
         g_selectedRow = std::max(0, static_cast<int>(g_filteredIndices.size()) - 1);
     }
+    if (g_lastClickedRow >= static_cast<int>(g_filteredIndices.size())) {
+        g_lastClickedRow = -1;
+    }
 }
 
 void PruneRecordLimits() {
@@ -687,21 +690,37 @@ void CaptureClipboardNow() {
                     if (bmi && dibBytes >= sizeof(BITMAPINFOHEADER) &&
                         bmi->bmiHeader.biSize >= sizeof(BITMAPINFOHEADER) &&
                         bmi->bmiHeader.biSize <= dibBytes) {
+                        const BITMAPINFOHEADER& hdr = bmi->bmiHeader;
+                        LONG absH = (hdr.biHeight < 0) ? -hdr.biHeight : hdr.biHeight;
+                        WORD bpp = hdr.biBitCount;
+                        bool validDims = (hdr.biWidth > 0 && hdr.biWidth <= 16384 &&
+                                          absH > 0 && absH <= 16384 &&
+                                          (bpp == 1 || bpp == 4 || bpp == 8 || bpp == 16 || bpp == 24 || bpp == 32));
                         SIZE_T colorTableBytes = 0;
-                        if (bmi->bmiHeader.biBitCount <= 8) {
-                            DWORD colors = bmi->bmiHeader.biClrUsed ? bmi->bmiHeader.biClrUsed : (1u << bmi->bmiHeader.biBitCount);
-                            colorTableBytes = static_cast<SIZE_T>(colors) * sizeof(RGBQUAD);
-                        } else if (bmi->bmiHeader.biCompression == BI_BITFIELDS &&
-                                   bmi->bmiHeader.biSize == sizeof(BITMAPINFOHEADER)) {
-                            // 仅 40 字节标准头在头后附加 3 DWORD 掩码；V4/V5 头已内嵌在 biSize 中
-                            colorTableBytes = 3 * sizeof(DWORD);
-                        }
-                        if (static_cast<SIZE_T>(bmi->bmiHeader.biSize) + colorTableBytes <= dibBytes) {
-                            const BYTE* bits = reinterpret_cast<const BYTE*>(bmi) + bmi->bmiHeader.biSize + colorTableBytes;
-                            HDC hdcScreen = GetDC(nullptr);
-                            hBmp = CreateDIBitmap(hdcScreen, &bmi->bmiHeader, CBM_INIT, bits, bmi, DIB_RGB_COLORS);
-                            ReleaseDC(nullptr, hdcScreen);
-                            ownBmp = (hBmp != nullptr);
+                        if (validDims) {
+                            if (bpp <= 8) {
+                                DWORD maxColors = (1u << bpp);
+                                DWORD colors = (hdr.biClrUsed > 0 && hdr.biClrUsed <= maxColors) ? hdr.biClrUsed : maxColors;
+                                colorTableBytes = static_cast<SIZE_T>(colors) * sizeof(RGBQUAD);
+                            } else if (hdr.biCompression == BI_BITFIELDS &&
+                                       hdr.biSize == sizeof(BITMAPINFOHEADER)) {
+                                // 仅 40 字节标准头在头后附加 3 DWORD 掩码；V4/V5 头已内嵌在 biSize 中
+                                colorTableBytes = 3 * sizeof(DWORD);
+                            }
+                            SIZE_T headerAndPalette = static_cast<SIZE_T>(hdr.biSize) + colorTableBytes;
+                            bool pixelLenOk = (headerAndPalette <= dibBytes);
+                            if (pixelLenOk && (hdr.biCompression == BI_RGB || hdr.biCompression == BI_BITFIELDS)) {
+                                SIZE_T rowStride = ((static_cast<SIZE_T>(hdr.biWidth) * bpp + 31) / 32) * 4;
+                                SIZE_T needPixels = rowStride * static_cast<SIZE_T>(absH);
+                                pixelLenOk = (needPixels <= dibBytes - headerAndPalette);
+                            }
+                            if (pixelLenOk) {
+                                const BYTE* bits = reinterpret_cast<const BYTE*>(bmi) + headerAndPalette;
+                                HDC hdcScreen = GetDC(nullptr);
+                                hBmp = CreateDIBitmap(hdcScreen, &hdr, CBM_INIT, bits, bmi, DIB_RGB_COLORS);
+                                ReleaseDC(nullptr, hdcScreen);
+                                ownBmp = (hBmp != nullptr);
+                            }
                         }
                     }
                     if (bmi) GlobalUnlock(hDib);
@@ -845,11 +864,12 @@ bool WriteImageToClipboard(const std::wstring& imageFileName) {
     }
 
     UINT w = 0, h = 0;
-    conv->GetSize(&w, &h);
-    UINT stride = w * 4;
-    UINT pixelBytes = stride * h;
+    if (FAILED(conv->GetSize(&w, &h)) || w == 0 || h == 0 || w > 16384 || h > 16384) return false;
+    size_t stride = static_cast<size_t>(w) * 4;
+    size_t pixelBytes = stride * static_cast<size_t>(h);
+    if (pixelBytes == 0 || pixelBytes > 256ULL * 1024 * 1024) return false;
     std::vector<BYTE> topDown(pixelBytes);
-    if (FAILED(conv->CopyPixels(nullptr, stride, pixelBytes, topDown.data()))) return false;
+    if (FAILED(conv->CopyPixels(nullptr, static_cast<UINT>(stride), static_cast<UINT>(pixelBytes), topDown.data()))) return false;
 
     // 构造 CF_DIB（bottom-up）
     HGLOBAL hMem = GlobalAlloc(GMEM_MOVEABLE, sizeof(BITMAPINFOHEADER) + pixelBytes);
@@ -867,12 +887,12 @@ bool WriteImageToClipboard(const std::wstring& imageFileName) {
     bih.biPlanes = 1;
     bih.biBitCount = 32;
     bih.biCompression = BI_RGB;
-    bih.biSizeImage = pixelBytes;
+    bih.biSizeImage = static_cast<DWORD>(pixelBytes);
     std::memcpy(dst, &bih, sizeof(bih));
 
     BYTE* dstPixels = dst + sizeof(bih);
-    for (UINT y = 0; y < h; ++y) {
-        std::memcpy(dstPixels + (h - 1 - y) * stride, topDown.data() + y * stride, stride);
+    for (size_t y = 0; y < h; ++y) {
+        std::memcpy(dstPixels + (static_cast<size_t>(h) - 1 - y) * stride, topDown.data() + y * stride, stride);
     }
     GlobalUnlock(hMem);
 
@@ -910,11 +930,12 @@ void HidePopup() {
     HWND h = g_popupHwnd;
     g_popupHwnd = nullptr;
     g_searchHwnd = nullptr;
-    g_origSearchProc = nullptr;
-    ReleasePopupResources();
+    // 先销毁窗口（子 EDIT 销毁过程仍需调用 g_origSearchProc），完成后再清空过程指针并释放资源
     if (h && IsWindow(h)) {
         DestroyWindow(h);
     }
+    g_origSearchProc = nullptr;
+    ReleasePopupResources();
     // 延迟 30 秒空闲再修剪工作集，避免连续开关剪贴板窗口发生缺页延迟（规则第 13 条）
     if (g_listenerHwnd && IsWindow(g_listenerHwnd)) {
         SetTimer(g_listenerHwnd, 201, 30000, nullptr);
@@ -1271,7 +1292,9 @@ LRESULT CALLBACK SearchEditSubclassProc(HWND hwnd, UINT msg, WPARAM wParam, LPAR
             }
         }
     }
-    return CallWindowProcW(g_origSearchProc, hwnd, msg, wParam, lParam);
+    return g_origSearchProc
+               ? CallWindowProcW(g_origSearchProc, hwnd, msg, wParam, lParam)
+               : DefWindowProcW(hwnd, msg, wParam, lParam);
 }
 
 LRESULT CALLBACK ListenerWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
@@ -1370,6 +1393,7 @@ LRESULT CALLBACK PopupWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam)
                 }
             }
             g_multiSelectedIds.clear();
+            g_lastClickedRow = -1;
             SaveHistory();
             RebuildFiltered();
             g_scrollY = 0.0f;
@@ -1383,6 +1407,7 @@ LRESULT CALLBACK PopupWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam)
                 g_activeTab = static_cast<FilterTab>(i);
                 g_scrollY = 0.0f;
                 g_selectedRow = 0;
+                g_lastClickedRow = -1;
                 g_multiSelectedIds.clear();
                 RebuildFiltered();
                 InvalidateRect(hwnd, nullptr, FALSE);
@@ -1422,9 +1447,10 @@ LRESULT CALLBACK PopupWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam)
                     ToggleMultiSelect(g_records[recIdx].id);
                     g_lastClickedRow = row;
                     InvalidateRect(hwnd, nullptr, FALSE);
-                } else if (shift && g_lastClickedRow >= 0) {
-                    int lo = std::min(g_lastClickedRow, row);
-                    int hi = std::max(g_lastClickedRow, row);
+                } else if (shift && g_lastClickedRow >= 0 &&
+                           g_lastClickedRow < static_cast<int>(g_filteredIndices.size())) {
+                    int lo = std::max(0, std::min(g_lastClickedRow, row));
+                    int hi = std::min(static_cast<int>(g_filteredIndices.size()) - 1, std::max(g_lastClickedRow, row));
                     for (int r = lo; r <= hi; ++r) {
                         uint64_t id = g_records[g_filteredIndices[r]].id;
                         if (FindMultiSelectOrder(id) == 0) g_multiSelectedIds.push_back(id);
@@ -1588,7 +1614,6 @@ LRESULT CALLBACK PopupWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam)
         if (hwnd == g_popupHwnd) {
             g_popupHwnd = nullptr;
             g_searchHwnd = nullptr;
-            g_origSearchProc = nullptr;
             ReleasePopupResources();
             if (g_host.SetPopupActive) {
                 g_host.SetPopupActive(FALSE);
