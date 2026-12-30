@@ -212,17 +212,49 @@ bool EnsureWic() {
                                       IID_PPV_ARGS(&g_wicFactory)));
 }
 
-std::wstring GetSnapshotFilePath() {
+std::wstring GetPluginDataSubDir() {
     if (!g_host.GetDataDir) return L"";
     wchar_t buf[MAX_PATH] = {};
     uint32_t len = g_host.GetDataDir(buf, MAX_PATH);
     if (len == 0) return L"";
-    std::wstring dir(buf, len);
-    std::wstring sub = dir + L"\\plugins";
+    std::wstring sub = std::wstring(buf, len) + L"\\plugins";
     CreateDirectoryW(sub.c_str(), nullptr);
     sub += L"\\file_quick_search";
     CreateDirectoryW(sub.c_str(), nullptr);
-    return sub + L"\\index.bin";
+    return sub;
+}
+
+std::wstring GetNormalSnapshotPath() {
+    std::wstring dir = GetPluginDataSubDir();
+    return dir.empty() ? L"" : (dir + L"\\index_normal.bin");
+}
+
+std::wstring GetMftSnapshotPath() {
+    std::wstring dir = GetPluginDataSubDir();
+    return dir.empty() ? L"" : (dir + L"\\index_mft.bin");
+}
+
+std::wstring GetPrefsFilePath() {
+    std::wstring dir = GetPluginDataSubDir();
+    return dir.empty() ? L"" : (dir + L"\\file_quick_search_prefs.dat");
+}
+
+// 兼容迁移旧版单文件 index.bin：根据头部 usedMft 标志自动归位到 index_mft.bin 或 index_normal.bin
+void MigrateLegacySnapshotIfNeeded() {
+    std::wstring dir = GetPluginDataSubDir();
+    if (dir.empty()) return;
+    std::wstring oldPath = dir + L"\\index.bin";
+    HANDLE h = CreateFileW(oldPath.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING, 0, nullptr);
+    if (h == INVALID_HANDLE_VALUE) return;
+    uint32_t hdr[3] = {};
+    DWORD rd = 0;
+    BOOL ok = ReadFile(h, hdr, sizeof(hdr), &rd, nullptr) && rd == sizeof(hdr);
+    CloseHandle(h);
+    if (!ok) return;
+    std::wstring target = (hdr[2] != 0) ? GetMftSnapshotPath() : GetNormalSnapshotPath();
+    if (!target.empty() && GetFileAttributesW(target.c_str()) == INVALID_FILE_ATTRIBUTES) {
+        MoveFileExW(oldPath.c_str(), target.c_str(), MOVEFILE_REPLACE_EXISTING);
+    }
 }
 
 void EnsureDefaultContentDir() {
@@ -1192,11 +1224,11 @@ LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) 
         InvalidateRect(hwnd, nullptr, FALSE);
         return 0;
     case WM_APP + 219: {
-        // 触发临时管理员权限 MFT 建索（独立短命进程，建完自动退出并瞬时载入快照）
+        // 触发临时管理员权限 MFT 建索（仅写入 index_mft.bin，建完自动退出并瞬时载入快照）
         if (g_adminBuildRunning.exchange(true)) return 0;
         if (g_adminBuildThread.joinable()) g_adminBuildThread.join();
-        std::wstring snapPath = GetSnapshotFilePath();
-        g_adminBuildThread = std::thread([snapPath]() {
+        std::wstring mftSnapPath = GetMftSnapshotPath();
+        g_adminBuildThread = std::thread([mftSnapPath]() {
             auto isElevated = []() -> bool {
                 HANDLE hTok = nullptr;
                 if (!OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &hTok)) return false;
@@ -1215,12 +1247,11 @@ LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) 
 
             wchar_t dllPath[MAX_PATH] = {};
             wchar_t sysDir[MAX_PATH] = {};
-            bool launched = false;
             if (g_hInst && GetModuleFileNameW(g_hInst, dllPath, MAX_PATH) > 0 &&
                 GetSystemDirectoryW(sysDir, MAX_PATH) > 0) {
                 std::wstring rundll = std::wstring(sysDir) + L"\\rundll32.exe";
                 // 注意：rundll32 必须传不带 W 的基名，系统才会匹配 RunMftIndexHelperW 并传入宽字符路径
-                std::wstring params = std::wstring(L"\"") + dllPath + L"\",RunMftIndexHelper \"" + snapPath + L"\"";
+                std::wstring params = std::wstring(L"\"") + dllPath + L"\",RunMftIndexHelper \"" + mftSnapPath + L"\"";
                 SHELLEXECUTEINFOW sei = {};
                 sei.cbSize = sizeof(sei);
                 sei.fMask = SEE_MASK_NOCLOSEPROCESS | SEE_MASK_NOASYNC;
@@ -1230,18 +1261,15 @@ LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) 
                 sei.nShow = SW_HIDE;
                 g_engine.SetExternalIndexingState(true);
                 if (ShellExecuteExW(&sei)) {
-                    launched = true;
                     if (sei.hProcess) {
                         WaitForSingleObject(sei.hProcess, 60000);
                         CloseHandle(sei.hProcess);
                     }
-                    g_engine.ReloadFromSnapshot();
+                    if (g_useAdminMft) {
+                        g_engine.ReloadFromSnapshot();
+                    }
                 }
                 g_engine.SetExternalIndexingState(false);
-            }
-            if (!launched) {
-                // 用户取消 UAC 时静默回退普通目录重建，不报错不卡死
-                g_engine.RebuildAsync();
             }
             g_adminBuildRunning.store(false);
         });
@@ -1345,21 +1373,29 @@ LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) 
         }
         if (g_mode == SearchMode::FileName && PtInRectF(xDip, yDip, g_rcAdminChk)) {
             g_useAdminMft = !g_useAdminMft;
-            // 保存偏好，勾选后下次打开文件快搜或点击重建索引时自动临时申请管理员 MFT 建索
-            std::wstring prefPath = GetSnapshotFilePath();
-            size_t slash = prefPath.find_last_of(L"\\/");
-            std::wstring dir = (slash == std::wstring::npos) ? L"." : prefPath.substr(0, slash);
-            HANDLE hPref = CreateFileW((dir + L"\\file_quick_search_prefs.dat").c_str(),
-                                       GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
-            if (hPref != INVALID_HANDLE_VALUE) {
-                const char* line = g_useAdminMft ? "admin_mft=1\n" : "admin_mft=0\n";
-                DWORD w = 0;
-                WriteFile(hPref, line, static_cast<DWORD>(strlen(line)), &w, nullptr);
-                CloseHandle(hPref);
+            std::wstring prefPath = GetPrefsFilePath();
+            if (!prefPath.empty()) {
+                HANDLE hPref = CreateFileW(prefPath.c_str(),
+                                           GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+                if (hPref != INVALID_HANDLE_VALUE) {
+                    const char* line = g_useAdminMft ? "admin_mft=1\n" : "admin_mft=0\n";
+                    DWORD w = 0;
+                    WriteFile(hPref, line, static_cast<DWORD>(strlen(line)), &w, nullptr);
+                    CloseHandle(hPref);
+                }
             }
+            // 双快照秒切：若目标模式已有快照直接瞬间切换（不重建、不弹 UAC）；仅当尚无快照时才首次建索
             if (g_useAdminMft) {
-                g_adminMftTriggeredThisSession = true;
-                PostMessageW(hwnd, WM_APP + 219, 0, 0);
+                bool loaded = g_engine.SwitchSnapshot(GetMftSnapshotPath(), true);
+                if (!loaded) {
+                    g_adminMftTriggeredThisSession = true;
+                    PostMessageW(hwnd, WM_APP + 219, 0, 0);
+                }
+            } else {
+                bool loaded = g_engine.SwitchSnapshot(GetNormalSnapshotPath(), false);
+                if (!loaded) {
+                    g_engine.RebuildAsync();
+                }
             }
             InvalidateRect(hwnd, nullptr, FALSE);
             return 0;
@@ -1680,10 +1716,13 @@ void ShowOrToggleWindow(HWND hostHwnd) {
         SetFocus(g_editHwnd);
         SendMessageW(g_editHwnd, EM_SETSEL, 0, -1);
     }
-    // 若用户勾选了“管理员运行”，本次会话首次打开文件快搜时异步触发一次临时管理员 MFT 建索（不阻塞窗口秒开）
+    // 仅当勾选了“管理员运行”且当前尚无 MFT 快照数据时，才在本会话首次打开窗口时申请一次临时提权建索
     if (g_useAdminMft && !g_adminMftTriggeredThisSession) {
-        g_adminMftTriggeredThisSession = true;
-        PostMessageW(g_hwnd, WM_APP + 219, 0, 0);
+        auto st = g_engine.GetStatus();
+        if (!st.usedMft || st.totalEntries == 0) {
+            g_adminMftTriggeredThisSession = true;
+            PostMessageW(g_hwnd, WM_APP + 219, 0, 0);
+        }
     }
 }
 
@@ -1710,12 +1749,11 @@ BOOL WINAPI PluginOnLoad(const SonicHostAPI* host) {
     RegisterClassExW(&iwc);
     g_idleHwnd = CreateWindowExW(0, kIdleWndClass, L"", 0, 0, 0, 0, 0, HWND_MESSAGE, nullptr, g_hInst, nullptr);
 
-    std::wstring snapPath = GetSnapshotFilePath();
+    MigrateLegacySnapshotIfNeeded();
     // 读取插件自身的“管理员运行”偏好（与主程序零耦合）
-    {
-        size_t slash = snapPath.find_last_of(L"\\/");
-        std::wstring dir = (slash == std::wstring::npos) ? L"." : snapPath.substr(0, slash);
-        HANDLE hPref = CreateFileW((dir + L"\\file_quick_search_prefs.dat").c_str(),
+    std::wstring prefPath = GetPrefsFilePath();
+    if (!prefPath.empty()) {
+        HANDLE hPref = CreateFileW(prefPath.c_str(),
                                    GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
         if (hPref != INVALID_HANDLE_VALUE) {
             char buf[64] = {};
@@ -1726,7 +1764,8 @@ BOOL WINAPI PluginOnLoad(const SonicHostAPI* host) {
             CloseHandle(hPref);
         }
     }
-    g_engine.Start(snapPath, []() {
+    std::wstring initSnap = g_useAdminMft ? GetMftSnapshotPath() : GetNormalSnapshotPath();
+    g_engine.Start(initSnap, g_useAdminMft, []() {
         HWND h = g_hwnd;
         if (h && IsWindow(h)) PostMessageW(h, kMsgIndexUpdated, 0, 0);
     });

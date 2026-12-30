@@ -89,9 +89,13 @@ FileIndexEngine::~FileIndexEngine() {
     }
 }
 
-void FileIndexEngine::Start(const std::wstring& snapshotPath, std::function<void()> onIndexUpdated) {
+void FileIndexEngine::Start(const std::wstring& snapshotPath, bool adminMode, std::function<void()> onIndexUpdated) {
     Stop();
-    m_snapshotPath = snapshotPath;
+    {
+        std::lock_guard<std::mutex> lk(m_pathMutex);
+        m_snapshotPath = snapshotPath;
+    }
+    m_adminMode.store(adminMode);
     size_t sl = snapshotPath.rfind(L'\\');
     m_runCountPath = (sl != std::wstring::npos)
         ? (snapshotPath.substr(0, sl + 1) + L"run_counts.bin")
@@ -229,15 +233,45 @@ void FileIndexEngine::Stop() {
     m_isIndexing.store(false);
 }
 
+bool FileIndexEngine::SwitchSnapshot(const std::wstring& snapshotPath, bool adminMode) {
+    {
+        std::lock_guard<std::mutex> lk(m_pathMutex);
+        m_snapshotPath = snapshotPath;
+    }
+    m_adminMode.store(adminMode);
+
+    IndexData snap;
+    if (!snapshotPath.empty() && LoadSnapshot(snap, snapshotPath) && !snap.entries.empty()) {
+        {
+            std::lock_guard<std::mutex> lk(m_dataMutex);
+            m_data = std::move(snap);
+        }
+        if (!m_stopFlag.load() && m_onUpdated) m_onUpdated();
+        return true;
+    }
+    // 目标模式尚无快照，清空当前内存数据等待该模式建索，避免残留旧模式数据显示混淆
+    {
+        std::lock_guard<std::mutex> lk(m_dataMutex);
+        m_data = {};
+    }
+    if (!m_stopFlag.load() && m_onUpdated) m_onUpdated();
+    return false;
+}
+
 void FileIndexEngine::RebuildAsync() {
     m_rebuildRequested.store(true);
     if (m_wakeEvent) SetEvent(m_wakeEvent);
 }
 
 bool FileIndexEngine::ReloadFromSnapshot() {
-    if (m_snapshotPath.empty()) return false;
+    std::wstring snapPath;
+    {
+        std::lock_guard<std::mutex> lk(m_pathMutex);
+        snapPath = m_snapshotPath;
+    }
+    if (snapPath.empty()) return false;
     IndexData snap;
-    if (!LoadSnapshot(snap) || snap.entries.empty()) return false;
+    if (!LoadSnapshot(snap, snapPath) || snap.entries.empty()) return false;
     {
         std::lock_guard<std::mutex> lk(m_dataMutex);
         m_data = std::move(snap);
@@ -254,10 +288,9 @@ void FileIndexEngine::SetExternalIndexingState(bool busy) {
 bool FileIndexEngine::BuildAndSaveSnapshotSync(const std::wstring& snapshotPath) {
     if (snapshotPath.empty()) return false;
     FileIndexEngine temp;
-    temp.m_snapshotPath = snapshotPath;
     IndexData fresh;
     if (!temp.BuildAllVolumes(fresh) || fresh.entries.empty()) return false;
-    return temp.SaveSnapshot(fresh);
+    return temp.SaveSnapshot(fresh, snapshotPath);
 }
 
 IndexStatus FileIndexEngine::GetStatus() const {
@@ -382,10 +415,16 @@ bool FileIndexEngine::WildcardMatch(const wchar_t* pat, size_t patLen, const wch
 void FileIndexEngine::WorkerMain(bool loadSnapshotFirst) {
     SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
 
+    auto getSnapPath = [&]() -> std::wstring {
+        std::lock_guard<std::mutex> lk(m_pathMutex);
+        return m_snapshotPath;
+    };
+
     bool hadSnapshot = false;
-    if (loadSnapshotFirst && !m_snapshotPath.empty()) {
+    std::wstring initPath = getSnapPath();
+    if (loadSnapshotFirst && !initPath.empty()) {
         IndexData snap;
-        if (LoadSnapshot(snap) && !snap.entries.empty()) {
+        if (LoadSnapshot(snap, initPath) && !snap.entries.empty()) {
             {
                 std::lock_guard<std::mutex> lk(m_dataMutex);
                 m_data = std::move(snap);
@@ -395,24 +434,6 @@ void FileIndexEngine::WorkerMain(bool loadSnapshotFirst) {
         }
     }
 
-    auto runBuild = [&]() {
-        if (m_stopFlag.load()) return;
-        m_isIndexing.store(true);
-        if (m_onUpdated) m_onUpdated();
-
-        IndexData fresh;
-        if (BuildAllVolumes(fresh) && !m_stopFlag.load()) {
-            SaveSnapshot(fresh);
-            {
-                std::lock_guard<std::mutex> lk(m_dataMutex);
-                m_data = std::move(fresh);
-            }
-        }
-        m_isIndexing.store(false);
-        if (!m_stopFlag.load() && m_onUpdated) m_onUpdated();
-    };
-
-    // 如果没有快照，立刻建索；已有快照时：若已是高完整度 MFT 快照且当前无管理员权限，保留 MFT 快照不降级覆盖
     auto isElevatedNow = []() -> bool {
         HANDLE hTok = nullptr;
         if (!OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &hTok)) return false;
@@ -423,31 +444,46 @@ void FileIndexEngine::WorkerMain(bool loadSnapshotFirst) {
         return ok;
     };
 
-    bool snapIsMft = false;
-    {
-        std::lock_guard<std::mutex> lk(m_dataMutex);
-        snapIsMft = m_data.usedMft;
-    }
+    auto runBuild = [&]() {
+        if (m_stopFlag.load()) return;
+        bool targetAdmin = m_adminMode.load();
+        // 处于管理员模式但当前进程非提权时，绝不用普通目录遍历覆写 index_mft.bin
+        if (targetAdmin && !isElevatedNow()) return;
+        std::wstring targetPath = getSnapPath();
+        m_isIndexing.store(true);
+        if (m_onUpdated) m_onUpdated();
 
-    if (!hadSnapshot) {
+        IndexData fresh;
+        if (BuildAllVolumes(fresh) && !m_stopFlag.load()) {
+            SaveSnapshot(fresh, targetPath);
+            // 若建索期间用户已切换到另一模式，只落盘不覆盖当前已切换的视图
+            if (m_adminMode.load() == targetAdmin) {
+                std::lock_guard<std::mutex> lk(m_dataMutex);
+                m_data = std::move(fresh);
+            }
+        }
+        m_isIndexing.store(false);
+        if (!m_stopFlag.load() && m_onUpdated) m_onUpdated();
+    };
+
+    // 普通模式且无快照时立即建索；管理员模式若无快照由用户打开窗口或勾选时按需提权建索（开机绝不擅自弹 UAC）
+    if (!hadSnapshot && !m_adminMode.load()) {
         runBuild();
-    } else if (m_wakeEvent && (!snapIsMft || isElevatedNow())) {
+    } else if (!m_adminMode.load() && m_wakeEvent) {
         DWORD waitRes = WaitForSingleObject(m_wakeEvent, 3000);
         if (!m_stopFlag.load() && (waitRes == WAIT_TIMEOUT || m_rebuildRequested.exchange(false))) {
             runBuild();
         }
     }
 
-    // 常驻等待手动重建指令；管理员 MFT 模式下每 2 秒轻量检查 USN 日志，否则每 10 分钟静默刷新
+    // 常驻等待手动重建指令；普通模式每 10 分钟静默刷新，管理员 MFT 快照模式仅靠实时目录监听维护（不降级覆盖）
     int idleTicks = 0;
     while (!m_stopFlag.load()) {
         if (!m_wakeEvent) break;
         bool hasUsn = false;
-        bool curUsedMft = false;
         {
             std::lock_guard<std::mutex> lk(m_dataMutex);
-            curUsedMft = m_data.usedMft;
-            hasUsn = m_data.usedMft && !m_data.usnVolumes.empty();
+            hasUsn = m_data.usedMft && !m_data.usnVolumes.empty() && isElevatedNow();
         }
         DWORD waitMs = hasUsn ? 2000 : (10 * 60 * 1000);
         DWORD wr = WaitForSingleObject(m_wakeEvent, waitMs);
@@ -464,7 +500,7 @@ void FileIndexEngine::WorkerMain(bool loadSnapshotFirst) {
                     runBuild();
                     idleTicks = 0;
                 }
-            } else if (!curUsedMft || isElevatedNow()) {
+            } else if (!m_adminMode.load()) {
                 runBuild();
             }
         }
@@ -962,9 +998,9 @@ void FileIndexEngine::IndexVolumeWalk(wchar_t driveLetter, IndexData& outData) {
     }
 }
 
-bool FileIndexEngine::SaveSnapshot(const IndexData& data) const {
-    if (m_snapshotPath.empty()) return false;
-    std::wstring tmpPath = m_snapshotPath + L".tmp";
+bool FileIndexEngine::SaveSnapshot(const IndexData& data, const std::wstring& path) const {
+    if (path.empty()) return false;
+    std::wstring tmpPath = path + L".tmp";
 
     HANDLE hFile = CreateFileW(tmpPath.c_str(), GENERIC_WRITE, 0, nullptr,
                                CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
@@ -1019,13 +1055,13 @@ bool FileIndexEngine::SaveSnapshot(const IndexData& data) const {
         DeleteFileW(tmpPath.c_str());
         return false;
     }
-    return MoveFileExW(tmpPath.c_str(), m_snapshotPath.c_str(),
+    return MoveFileExW(tmpPath.c_str(), path.c_str(),
                        MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH) != FALSE;
 }
 
-bool FileIndexEngine::LoadSnapshot(IndexData& outData) const {
-    if (m_snapshotPath.empty()) return false;
-    HANDLE hFile = CreateFileW(m_snapshotPath.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr,
+bool FileIndexEngine::LoadSnapshot(IndexData& outData, const std::wstring& path) const {
+    if (path.empty()) return false;
+    HANDLE hFile = CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr,
                                OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
     if (hFile == INVALID_HANDLE_VALUE) return false;
 

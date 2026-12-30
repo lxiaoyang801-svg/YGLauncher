@@ -69,8 +69,11 @@ public:
     FileIndexEngine();
     ~FileIndexEngine();
 
-    // 启动索引引擎（立即返回，后台加载快照并增量/全量建索引）
-    void Start(const std::wstring& snapshotPath, std::function<void()> onIndexUpdated);
+    // 启动索引引擎（立即返回，后台加载对应模式快照；adminMode=true 时不自动用普通遍历覆盖 MFT 快照）
+    void Start(const std::wstring& snapshotPath, bool adminMode, std::function<void()> onIndexUpdated);
+
+    // 切换索引模式与对应快照文件：若目标快照已存在则瞬间载入返回 true（无需重建），否则返回 false
+    bool SwitchSnapshot(const std::wstring& snapshotPath, bool adminMode);
 
     // 停止所有后台线程（OnUnload 时必须同步完成，防止热重载野线程崩溃）
     void Stop();
@@ -145,8 +148,8 @@ private:
     bool BuildAllVolumes(IndexData& outData);
     bool TryIndexVolumeMft(wchar_t driveLetter, IndexData& outData);
     void IndexVolumeWalk(wchar_t driveLetter, IndexData& outData);
-    bool SaveSnapshot(const IndexData& data) const;
-    bool LoadSnapshot(IndexData& outData) const;
+    bool SaveSnapshot(const IndexData& data, const std::wstring& path) const;
+    bool LoadSnapshot(IndexData& outData, const std::wstring& path) const;
     void SaveRunCountsLocked() const;
     void LoadRunCounts();
 
@@ -164,7 +167,9 @@ private:
     static bool IsPureAsciiAlphaNum(const std::wstring& s);
     static bool HasNonAscii(const wchar_t* s, size_t len);
 
+    mutable std::mutex m_pathMutex;
     std::wstring m_snapshotPath;
+    std::atomic<bool> m_adminMode{ false };
     std::wstring m_runCountPath;
     std::vector<std::wstring> m_userPriorityDirs; // 桌面/下载/文档路径前缀
     std::function<void()> m_onUpdated;
