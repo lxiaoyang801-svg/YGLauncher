@@ -48,13 +48,16 @@ public:
 
 private:
     HICON ExtractHighResHIcon(const std::wstring& path);
+    HBITMAP ExtractShellHighResBitmap(const std::wstring& path, int targetPx);
     bool SaveHIconAsPng(HICON hIcon, const std::wstring& pngPath);
+    bool SaveHBitmapAsPng(HBITMAP hBmp, const std::wstring& pngPath);
     Microsoft::WRL::ComPtr<ID2D1Bitmap> LoadBitmapFromPng(ID2D1RenderTarget* rt, const std::wstring& pngPath);
     Microsoft::WRL::ComPtr<ID2D1Bitmap> CreateBitmapFromHIcon(ID2D1RenderTarget* rt, HICON hIcon);
 
     Microsoft::WRL::ComPtr<IWICImagingFactory> m_wicFactory;
     std::unordered_map<uint64_t, Microsoft::WRL::ComPtr<ID2D1Bitmap>> m_itemBitmaps;
     std::unordered_map<uint64_t, bool> m_itemFailed;
+    std::unordered_map<uint64_t, bool> m_itemUpgraded;
     std::unordered_map<std::wstring, Microsoft::WRL::ComPtr<ID2D1Bitmap>> m_fileBitmaps;
 
     // 皮肤背景图缓存

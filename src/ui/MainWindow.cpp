@@ -1115,10 +1115,15 @@ void MainWindow::DrawItemGrid(ID2D1HwndRenderTarget* rt, const ThemePalette& pal
                                    ? item.rawPath : item.targetPath;
         ID2D1Bitmap* bmp = m_iconCache.GetItemBitmap(rt, item.id, iconSrc);
 
+        auto snapDip = [&](float v) {
+            return PxToDip(std::round(DipToPx(v)));
+        };
+
         if (isList) {
-            float listIcon = std::min(iconDip * 0.72f, (cell.bottom - cell.top) - 10.0f);
-            float iy = cell.top + ((cell.bottom - cell.top) - listIcon) * 0.5f;
-            D2D1_RECT_F iconRect = D2D1::RectF(cell.left + 10.0f, iy, cell.left + 10.0f + listIcon, iy + listIcon);
+            float listIcon = snapDip(std::min(iconDip * 0.72f, (cell.bottom - cell.top) - 10.0f));
+            float ix = snapDip(cell.left + 10.0f);
+            float iy = snapDip(cell.top + ((cell.bottom - cell.top) - listIcon) * 0.5f);
+            D2D1_RECT_F iconRect = D2D1::RectF(ix, iy, ix + listIcon, iy + listIcon);
             if (bmp) rt->DrawBitmap(bmp, iconRect, item.isMissing ? 0.38f : 1.0f, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR);
             else if (ShellHelper::IsUrlPath(item.targetPath) || ShellHelper::IsUrlPath(item.rawPath)) m_renderer.DrawWebIconPlaceholder(iconRect);
             else m_renderer.DrawMissingPlaceholder(iconRect);
@@ -1137,9 +1142,10 @@ void MainWindow::DrawItemGrid(ID2D1HwndRenderTarget* rt, const ThemePalette& pal
                               m_renderer.Brush(D2DRenderer::Hex(pal.textMuted)));
             }
         } else {
-            float iconX = cell.left + ((cell.right - cell.left) - iconDip) * 0.5f;
-            float iconY = cell.top + 8.0f;
-            D2D1_RECT_F iconRect = D2D1::RectF(iconX, iconY, iconX + iconDip, iconY + iconDip);
+            float drawIconDip = snapDip(iconDip);
+            float iconX = snapDip(cell.left + ((cell.right - cell.left) - drawIconDip) * 0.5f);
+            float iconY = snapDip(cell.top + 8.0f);
+            D2D1_RECT_F iconRect = D2D1::RectF(iconX, iconY, iconX + drawIconDip, iconY + drawIconDip);
             if (bmp) rt->DrawBitmap(bmp, iconRect, item.isMissing ? 0.38f : 1.0f, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR);
             else if (ShellHelper::IsUrlPath(item.targetPath) || ShellHelper::IsUrlPath(item.rawPath)) m_renderer.DrawWebIconPlaceholder(iconRect);
             else m_renderer.DrawMissingPlaceholder(iconRect);

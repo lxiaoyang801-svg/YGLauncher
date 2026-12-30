@@ -27,6 +27,24 @@ std::wstring IconCache::GetIconPngPath(uint64_t itemId) {
     return ShellHelper::GetIconsDir() + L"\\" + std::to_wstring(itemId) + L".png";
 }
 
+HBITMAP IconCache::ExtractShellHighResBitmap(const std::wstring& path, int targetPx) {
+    if (path.empty() || path.find(L',') != std::wstring::npos) return nullptr;
+    ComPtr<IShellItemImageFactory> factory;
+    if (FAILED(SHCreateItemFromParsingName(path.c_str(), nullptr, IID_PPV_ARGS(&factory))) || !factory) {
+        return nullptr;
+    }
+    SIZE sz = { targetPx, targetPx };
+    HBITMAP hBmp = nullptr;
+    // 优先请求高清图标位图（自动满幅居中，保留 32bpp Alpha 透明通道，无 SHIL_JUMBO 缩角问题）
+    if (SUCCEEDED(factory->GetImage(sz, SIIGBF_ICONONLY | SIIGBF_BIGGERSIZEOK, &hBmp)) && hBmp) {
+        return hBmp;
+    }
+    if (SUCCEEDED(factory->GetImage(sz, SIIGBF_ICONONLY, &hBmp)) && hBmp) {
+        return hBmp;
+    }
+    return nullptr;
+}
+
 HICON IconCache::ExtractHighResHIcon(const std::wstring& path) {
     if (path.empty()) return nullptr;
 
@@ -38,6 +56,11 @@ HICON IconCache::ExtractHighResHIcon(const std::wstring& path) {
         wchar_t* endPtr = nullptr;
         long iconIdx = wcstol(idxPart.c_str(), &endPtr, 10);
         if (endPtr && *endPtr == L'\0' && ShellHelper::PathExists(filePart)) {
+            HICON hHiRes = nullptr;
+            if (PrivateExtractIconsW(filePart.c_str(), static_cast<int>(iconIdx), 128, 128,
+                                     &hHiRes, nullptr, 1, 0) > 0 && hHiRes) {
+                return hHiRes;
+            }
             HICON hLarge = nullptr;
             if (ExtractIconExW(filePart.c_str(), static_cast<int>(iconIdx), &hLarge, nullptr, 1) > 0 && hLarge) {
                 return hLarge;
@@ -48,7 +71,7 @@ HICON IconCache::ExtractHighResHIcon(const std::wstring& path) {
     SHFILEINFOW sfi = {};
     DWORD_PTR res = SHGetFileInfoW(path.c_str(), 0, &sfi, sizeof(sfi), SHGFI_SYSICONINDEX);
     if (res != 0) {
-        // 优先尝试 SHIL_EXTRALARGE (48x48)，清晰且不会像 JUMBO 那样把小图标缩在左上角
+        // 优先尝试 SHIL_EXTRALARGE (48x48)，作为高清位图提取失败时的回退
         IImageList* pImgList = nullptr;
         if (SUCCEEDED(SHGetImageList(SHIL_EXTRALARGE, IID_IImageList, reinterpret_cast<void**>(&pImgList))) && pImgList) {
             HICON hIcon = nullptr;
@@ -66,6 +89,38 @@ HICON IconCache::ExtractHighResHIcon(const std::wstring& path) {
         return fallback.hIcon;
     }
     return nullptr;
+}
+
+bool IconCache::SaveHBitmapAsPng(HBITMAP hBmp, const std::wstring& pngPath) {
+    if (!hBmp || !m_wicFactory) return false;
+
+    ComPtr<IWICBitmap> wicBitmap;
+    if (FAILED(m_wicFactory->CreateBitmapFromHBITMAP(hBmp, nullptr, WICBitmapUseAlpha, &wicBitmap))) {
+        return false;
+    }
+
+    ComPtr<IWICStream> stream;
+    if (FAILED(m_wicFactory->CreateStream(&stream))) return false;
+    if (FAILED(stream->InitializeFromFilename(pngPath.c_str(), GENERIC_WRITE))) return false;
+
+    ComPtr<IWICBitmapEncoder> encoder;
+    if (FAILED(m_wicFactory->CreateEncoder(GUID_ContainerFormatPng, nullptr, &encoder))) return false;
+    if (FAILED(encoder->Initialize(stream.Get(), WICBitmapEncoderNoCache))) return false;
+
+    ComPtr<IWICBitmapFrameEncode> frame;
+    if (FAILED(encoder->CreateNewFrame(&frame, nullptr))) return false;
+    if (FAILED(frame->Initialize(nullptr))) return false;
+
+    UINT w = 0, h = 0;
+    wicBitmap->GetSize(&w, &h);
+    frame->SetSize(w, h);
+    WICPixelFormatGUID format = GUID_WICPixelFormat32bppBGRA;
+    frame->SetPixelFormat(&format);
+
+    if (FAILED(frame->WriteSource(wicBitmap.Get(), nullptr))) return false;
+    if (FAILED(frame->Commit())) return false;
+    if (FAILED(encoder->Commit())) return false;
+    return true;
 }
 
 bool IconCache::SaveHIconAsPng(HICON hIcon, const std::wstring& pngPath) {
@@ -106,10 +161,19 @@ bool IconCache::ExtractAndSaveIcon(uint64_t itemId, const std::wstring& sourcePa
     if (!overwrite && ShellHelper::PathExists(pngPath)) {
         return true;
     }
-    HICON hIcon = ExtractHighResHIcon(sourcePath);
-    if (!hIcon) return false;
-    bool ok = SaveHIconAsPng(hIcon, pngPath);
-    DestroyIcon(hIcon);
+    bool ok = false;
+    // 优先提取 128x128 真高清 Shell 图标，确保 125%/150%/200% DPI 与大/超大图标模式都清晰锐利
+    HBITMAP hHiBmp = ExtractShellHighResBitmap(sourcePath, 128);
+    if (hHiBmp) {
+        ok = SaveHBitmapAsPng(hHiBmp, pngPath);
+        DeleteObject(hHiBmp);
+    }
+    if (!ok) {
+        HICON hIcon = ExtractHighResHIcon(sourcePath);
+        if (!hIcon) return false;
+        ok = SaveHIconAsPng(hIcon, pngPath);
+        DestroyIcon(hIcon);
+    }
     if (ok) {
         m_itemBitmaps.erase(itemId);
         m_itemFailed.erase(itemId);
@@ -184,6 +248,15 @@ ID2D1Bitmap* IconCache::GetItemBitmap(ID2D1RenderTarget* rt, uint64_t itemId, co
     }
 
     ComPtr<ID2D1Bitmap> bmp = LoadBitmapFromPng(rt, pngPath);
+    // 自动把历史遗留的低分辨率缓存（<64px）无缝升级为 128x128 高清图标
+    if (bmp && bmp->GetPixelSize().width < 64 && !m_itemUpgraded.count(itemId) &&
+        !sourcePath.empty() && !ShellHelper::IsUrlPath(sourcePath) && ShellHelper::PathExists(sourcePath)) {
+        m_itemUpgraded[itemId] = true;
+        if (ExtractAndSaveIcon(itemId, sourcePath, true)) {
+            ComPtr<ID2D1Bitmap> hiBmp = LoadBitmapFromPng(rt, pngPath);
+            if (hiBmp) bmp = std::move(hiBmp);
+        }
+    }
     if (bmp) {
         ID2D1Bitmap* raw = bmp.Get();
         m_itemBitmaps[itemId] = std::move(bmp);

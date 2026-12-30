@@ -15,12 +15,27 @@ TrayIcon::~TrayIcon() {
 }
 
 HICON TrayIcon::CreateDefaultAppIcon() {
-    // 统一从 YGLauncher.exe 内嵌图标资源 (ID=101, resources/app.ico) 加载，保证 exe 与托盘图标完全一致
+    // 统一从 YGLauncher.exe 内嵌图标资源 (ID=101, resources/app.ico) 加载，按当前屏幕 DPI 匹配精确尺寸帧（16/20/24/32）
     HINSTANCE hInst = GetModuleHandleW(nullptr);
+    int cx = GetSystemMetrics(SM_CXSMICON);
+    int cy = GetSystemMetrics(SM_CYSMICON);
+    HMODULE hUser32 = GetModuleHandleW(L"user32.dll");
+    if (hUser32) {
+        using GetDpiForSystemFn = UINT(WINAPI*)();
+        using GetSystemMetricsForDpiFn = int(WINAPI*)(int, UINT);
+        auto fnDpi = reinterpret_cast<GetDpiForSystemFn>(GetProcAddress(hUser32, "GetDpiForSystem"));
+        auto fnMetrics = reinterpret_cast<GetSystemMetricsForDpiFn>(GetProcAddress(hUser32, "GetSystemMetricsForDpi"));
+        if (fnDpi && fnMetrics) {
+            UINT dpi = fnDpi();
+            if (dpi >= 96) {
+                cx = fnMetrics(SM_CXSMICON, dpi);
+                cy = fnMetrics(SM_CYSMICON, dpi);
+            }
+        }
+    }
     HICON hIcon = static_cast<HICON>(LoadImageW(
         hInst, MAKEINTRESOURCEW(101), IMAGE_ICON,
-        GetSystemMetrics(SM_CXSMICON), GetSystemMetrics(SM_CYSMICON),
-        LR_DEFAULTCOLOR));
+        cx, cy, LR_DEFAULTCOLOR));
     if (hIcon) return hIcon;
     return LoadIconW(nullptr, IDI_APPLICATION);
 }

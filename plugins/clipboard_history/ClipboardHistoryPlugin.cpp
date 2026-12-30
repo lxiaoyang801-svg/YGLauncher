@@ -1003,7 +1003,7 @@ void PaintPopup(HWND hwnd) {
     g_brush->SetColor(Hex(0xEAEAEA));
     g_rt->DrawLine(D2D1::Point2F(0, kHeaderH - 0.5f), D2D1::Point2F(w, kHeaderH - 0.5f), g_brush.Get(), 1.0f);
 
-    std::wstring title = L"剪贴板历史 · " + std::to_wstring(g_filteredIndices.size()) + L" 条";
+    std::wstring title = L"剪切板 · " + std::to_wstring(g_filteredIndices.size()) + L" 条";
     g_brush->SetColor(Hex(0x1F1F1F));
     g_rt->DrawTextW(title.c_str(), static_cast<UINT32>(title.size()), g_fmtTitle.Get(),
                     D2D1::RectF(12, 0, w - 122, kHeaderH), g_brush.Get());
@@ -1558,7 +1558,7 @@ void ShowOrTogglePopup(HWND hostHwnd, const RECT* anchorScreen) {
 
         g_popupHwnd = CreateWindowExW(
             WS_EX_TOPMOST | WS_EX_TOOLWINDOW,
-            kPopupClass, L"剪贴板历史",
+            kPopupClass, L"剪切板",
             WS_POPUP | WS_CLIPCHILDREN,
             0, 0, wPx, hPx,
             nullptr, nullptr, g_hInst, nullptr);
@@ -1691,7 +1691,7 @@ void WINAPI PluginOnToggle(HWND hostHwnd) {
 const SonicPluginAPI g_api = {
     SONIC_PLUGIN_API_VERSION,
     L"clipboard_history",
-    L"剪贴板历史",
+    L"剪切板",
     L"参考 Tools3000：分类筛选、图片/文件支持、回收站后悔药、Alt+1~9瞬贴、Ctrl多选合并粘贴",
     L"1.1.0",
     &PluginOnLoad,
