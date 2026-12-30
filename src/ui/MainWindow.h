@@ -218,6 +218,7 @@ private:
     DockEdge m_dockEdge = DockEdge::None;
     bool m_isDockedHidden = false;
     bool m_holdExpandedUntilBlur = false;
+    ULONGLONG m_holdExpandProtectUntilTick = 0;
     bool m_hiddenByFullscreen = false;
     RECT m_expandedRectPx = {};
     ULONGLONG m_mouseLeaveTick = 0;

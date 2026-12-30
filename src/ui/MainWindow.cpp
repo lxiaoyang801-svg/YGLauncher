@@ -434,7 +434,11 @@ LRESULT MainWindow::WndProc(UINT msg, WPARAM wParam, LPARAM lParam) {
 
     case WM_ACTIVATE:
         if (LOWORD(wParam) == WA_INACTIVE) {
-            m_holdExpandedUntilBlur = false;
+            // 双击托盘第 2 下或双击 EXE 唤醒瞬间，系统可能短暂把焦点给任务栏/资源管理器，
+            // 在保护期内不解除展开保持，避免刚展开 300ms 就立刻缩回
+            if (GetTickCount64() >= m_holdExpandProtectUntilTick) {
+                m_holdExpandedUntilBlur = false;
+            }
             HideItemTooltip();
             if (m_searchOpen && !m_menuActive) {
                 ToggleSearchBox(false);
@@ -2840,8 +2844,13 @@ void MainWindow::ActivateAndShow() {
     }
     if (m_isDockedHidden) {
         ExpandFromDockEdge();
-        // 通过托盘双击或快捷键主动展开时保持显示，防止鼠标在托盘区导致 300ms 后立刻缩回
+    }
+    if (m_dockEdge != DockEdge::None) {
+        // 通过托盘双击、双击 EXE 或快捷键主动唤出时保持展开，
+        // 直到鼠标进入后再离开，或保护期结束后窗口失焦
         m_holdExpandedUntilBlur = true;
+        m_holdExpandProtectUntilTick = GetTickCount64() + 600;
+        m_mouseLeaveTick = 0;
     }
     ShowWindow(m_hwnd, SW_SHOW);
     SetWindowPos(m_hwnd,
@@ -2946,7 +2955,7 @@ bool MainWindow::IsDockAutoHideBlocked() const {
     return m_menuActive || m_pluginPopupActive || m_searchOpen ||
            m_draggingScroll || m_isDraggingItem || m_settingsWindow.IsOpen() ||
            (m_overflowPopupHwnd && IsWindowVisible(m_overflowPopupHwnd)) ||
-           (m_holdExpandedUntilBlur && GetForegroundWindow() == m_hwnd);
+           m_holdExpandedUntilBlur;
 }
 
 void MainWindow::OnDockTimer() {

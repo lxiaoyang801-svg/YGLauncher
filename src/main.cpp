@@ -33,11 +33,16 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR lpCmdLine, int) {
     }
     if (argv) LocalFree(argv);
 
-    // 2. 单实例检测：如果已运行，直接唤醒已有窗口
+    // 2. 单实例检测：如果已运行，移交前台权限并直接唤醒已有窗口
     HANDLE hMutex = CreateMutexW(nullptr, TRUE, L"Local\\YGLauncher_SingleInstance_Mutex");
     if (hMutex && GetLastError() == ERROR_ALREADY_EXISTS) {
         HWND existing = FindWindowW(sonic::MainWindow::kWindowClassName, nullptr);
         if (existing) {
+            DWORD existingPid = 0;
+            GetWindowThreadProcessId(existing, &existingPid);
+            if (existingPid != 0) {
+                AllowSetForegroundWindow(existingPid);
+            }
             PostMessageW(existing, sonic::MainWindow::kMsgActivateInstance, 0, 0);
         }
         CloseHandle(hMutex);
