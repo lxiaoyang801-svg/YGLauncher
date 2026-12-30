@@ -7,6 +7,7 @@ add_library(FileQuickSearch SHARED
 
 target_include_directories(FileQuickSearch PRIVATE
     "${CMAKE_SOURCE_DIR}/include"
+    "${CMAKE_SOURCE_DIR}/src"
 )
 
 target_link_libraries(FileQuickSearch PRIVATE

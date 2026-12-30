@@ -16,6 +16,7 @@ constexpr UINT kMsgHostClick = WM_APP + 201;
 constexpr UINT kMsgHostToggle = WM_APP + 202;
 constexpr UINT kMsgHostUnload = WM_APP + 203;
 constexpr UINT kMsgHostPing = WM_APP + 204;
+constexpr UINT kMsgHostAppearance = WM_APP + 205;
 constexpr UINT kMsgNotifyPopupActive = WM_APP + 103;
 constexpr UINT kMsgNotifyRefreshBar = WM_APP + 104;
 
@@ -26,6 +27,8 @@ HANDLE g_hostPipe = INVALID_HANDLE_VALUE;
 const SonicPluginAPI* g_hostApiPtr = nullptr;
 RECT g_hostPendingAnchor = {};
 std::atomic<bool> g_hostExiting{ false };
+std::atomic<bool> g_hostIsDark{ false };
+std::atomic<uint8_t> g_hostAlpha{ 255 };
 
 uint32_t WINAPI HostGetDataDir(wchar_t* buffer, uint32_t bufferChars) {
     if (!buffer || bufferChars == 0) return static_cast<uint32_t>(g_hostDataDir.size() + 1);
@@ -43,6 +46,20 @@ void WINAPI HostRequestRefresh() {
     if (g_hostMainHwnd && IsWindow(g_hostMainHwnd)) {
         PostMessageW(g_hostMainHwnd, kMsgNotifyRefreshBar, 0, 0);
     }
+}
+
+void WINAPI HostGetAppearance(BOOL* outIsDark, uint8_t* outAlpha) {
+    if (outIsDark) *outIsDark = g_hostIsDark.load() ? TRUE : FALSE;
+    if (outAlpha) *outAlpha = g_hostAlpha.load();
+}
+
+BOOL CALLBACK BroadcastAppearanceEnumProc(HWND hwnd, LPARAM) {
+    if (hwnd && hwnd != g_hostCtrlHwnd && IsWindow(hwnd)) {
+        PostMessageW(hwnd, SONIC_PLUGIN_MSG_APPEARANCE_CHANGED,
+                     g_hostIsDark.load() ? 1 : 0,
+                     static_cast<LPARAM>(g_hostAlpha.load()));
+    }
+    return TRUE;
 }
 
 std::string HostWideToUtf8(const std::wstring& w) {
@@ -128,6 +145,9 @@ LRESULT CALLBACK HostCtrlWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPar
         }
         return 0;
     }
+    case kMsgHostAppearance:
+        EnumThreadWindows(GetCurrentThreadId(), &BroadcastAppearanceEnumProc, 0);
+        return 0;
     case kMsgHostUnload:
         g_hostExiting = true;
         SafeHostOnUnload(g_hostApiPtr);
@@ -214,6 +234,7 @@ int RunPluginHostMode(HINSTANCE hInstance, int argc, LPWSTR* argv) {
     hostApi.GetDataDir = &HostGetDataDir;
     hostApi.SetPopupActive = &HostSetPopupActive;
     hostApi.RequestPluginBarRefresh = &HostRequestRefresh;
+    hostApi.GetAppearance = &HostGetAppearance;
 
     if (!SafeLoadHostPlugin(g_hostApiPtr, &hostApi)) {
         FreeLibrary(hMod);
@@ -273,6 +294,13 @@ int RunPluginHostMode(HINSTANCE hInstance, int argc, LPWSTR* argv) {
                     }
                 } else if (line == "TOGGLE") {
                     PostMessageW(g_hostCtrlHwnd, kMsgHostToggle, 0, 0);
+                } else if (line.rfind("APPEARANCE ", 0) == 0) {
+                    int dk = 0, al = 255;
+                    if (std::sscanf(line.c_str() + 11, "%d %d", &dk, &al) == 2) {
+                        g_hostIsDark.store(dk != 0);
+                        g_hostAlpha.store(static_cast<uint8_t>(al < 60 ? 60 : (al > 255 ? 255 : al)));
+                        PostMessageW(g_hostCtrlHwnd, kMsgHostAppearance, 0, 0);
+                    }
                 } else if (line == "PING") {
                     PostMessageW(g_hostCtrlHwnd, kMsgHostPing, 0, 0);
                 } else if (line == "UNLOAD") {

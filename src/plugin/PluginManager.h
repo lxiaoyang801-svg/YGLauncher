@@ -58,6 +58,7 @@ public:
     void CheckPluginHealth();
     bool HasActiveProbeWork() const;
     void SetPopupActiveState(bool active);
+    void SetAppearance(bool isDark, uint8_t alpha);
     void OnPluginProcessExited(uint64_t instanceToken);
 
     const std::vector<PluginEntry>& Entries() const { return m_entries; }
@@ -128,6 +129,8 @@ private:
     std::atomic<uint64_t> m_shadowCounter{ 1 };
     uint64_t m_instanceSeq = 1;
     bool m_popupActive = false;
+    bool m_isDark = false;
+    uint8_t m_alpha = 255;
 
     std::atomic<bool> m_stopWatch{ false };
     HANDLE m_watchDirHandle = INVALID_HANDLE_VALUE;

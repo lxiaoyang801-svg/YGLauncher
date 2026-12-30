@@ -114,6 +114,7 @@ void MainWindow::ApplyWindowEffects() {
 
     // 同步全局弹窗主题风格与透明度（规则第 11 条）
     Dialogs::SetAppearance(m_config.themeMode, m_config.windowOpacity);
+    m_plugins.SetAppearance(Theme::Resolve(m_config.themeMode).isDark, alpha);
     if (m_tooltipHwnd && IsWindow(m_tooltipHwnd)) {
         m_tipIsDark = Theme::Resolve(m_config.themeMode).isDark;
         LONG_PTR tipEx = GetWindowLongPtrW(m_tooltipHwnd, GWL_EXSTYLE);

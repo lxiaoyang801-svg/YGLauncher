@@ -101,11 +101,18 @@ private:
         uint32_t dirIdx = 0;
         uint32_t nameOffset = 0;
         uint16_t nameLen = 0;
-        uint8_t flags = 0; // bit0: isDir, bit1..3: FileCategory
+        uint8_t flags = 0; // bit0: isDir, bit1..3: FileCategory, bit7: deleted
         uint8_t driveIdx = 0;
 
         bool IsDir() const { return (flags & 1u) != 0; }
+        bool IsDeleted() const { return (flags & 0x80u) != 0; }
         FileCategory Category() const { return static_cast<FileCategory>((flags >> 1) & 0x07u); }
+    };
+
+    struct UsnVolumeState {
+        wchar_t driveLetter = L'C';
+        DWORDLONG journalId = 0;
+        USN nextUsn = 0;
     };
 
     struct IndexData {
@@ -113,11 +120,16 @@ private:
         std::vector<wchar_t> namePool;
         std::vector<wchar_t> nameLowerPool;
         std::vector<Entry> entries;
+        std::vector<UsnVolumeState> usnVolumes;
         bool usedMft = false;
         size_t volumeCount = 0;
     };
 
     void WorkerMain(bool loadSnapshotFirst);
+    void RealtimeWatchMain();
+    void ApplyIncrementalAdd(const std::wstring& fullPath);
+    void ApplyIncrementalRemove(const std::wstring& fullPath);
+    bool PollUsnChanges();
     bool BuildAllVolumes(IndexData& outData);
     bool TryIndexVolumeMft(wchar_t driveLetter, IndexData& outData);
     void IndexVolumeWalk(wchar_t driveLetter, IndexData& outData);
@@ -128,6 +140,8 @@ private:
     static bool ShouldSkipDirName(const wchar_t* name);
     static bool WildcardMatch(const wchar_t* pat, size_t patLen, const wchar_t* str, size_t strLen);
     static std::wstring ToLowerFast(const std::wstring& s);
+    static bool IsPureAsciiAlphaNum(const std::wstring& s);
+    static bool HasNonAscii(const wchar_t* s, size_t len);
 
     std::wstring m_snapshotPath;
     std::function<void()> m_onUpdated;
@@ -139,7 +153,9 @@ private:
     std::atomic<bool> m_isIndexing{ false };
     std::atomic<bool> m_rebuildRequested{ false };
     HANDLE m_wakeEvent = nullptr;
+    HANDLE m_watchStopEvent = nullptr;
     std::thread m_worker;
+    std::thread m_watchThread;
 };
 
 } // namespace fqs

@@ -10,6 +10,9 @@ extern "C" {
 // 插件 ABI 版本号，不兼容变更时递增
 #define SONIC_PLUGIN_API_VERSION 1
 
+// 宿主外观变化广播消息（插件顶层窗口可监听此消息实时刷新深浅主题与透明度）
+#define SONIC_PLUGIN_MSG_APPEARANCE_CHANGED (WM_APP + 250)
+
 // 宿主提供给 DLL 插件的回调接口表
 typedef struct SonicHostAPI {
     uint32_t apiVersion;
@@ -23,6 +26,9 @@ typedef struct SonicHostAPI {
 
     // 通知宿主刷新底部插件栏显示
     void (WINAPI* RequestPluginBarRefresh)(void);
+
+    // 获取主程序当前深浅主题与透明度（outIsDark: TRUE=深色, outAlpha: 102..255）
+    void (WINAPI* GetAppearance)(BOOL* outIsDark, uint8_t* outAlpha);
 } SonicHostAPI;
 
 // DLL 插件元数据与生命周期回调表

@@ -1,5 +1,7 @@
 #include "FileIndexEngine.h"
+#include "core/PinyinHelper.h"
 
+#include <shlobj.h>
 #include <winioctl.h>
 #include <algorithm>
 #include <chrono>
@@ -40,6 +42,7 @@ bool ContainsLower(const wchar_t* hay, size_t hayLen, const wchar_t* needle, siz
 
 FileIndexEngine::FileIndexEngine() {
     m_wakeEvent = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+    m_watchStopEvent = CreateEventW(nullptr, TRUE, FALSE, nullptr);
 }
 
 FileIndexEngine::~FileIndexEngine() {
@@ -47,6 +50,10 @@ FileIndexEngine::~FileIndexEngine() {
     if (m_wakeEvent) {
         CloseHandle(m_wakeEvent);
         m_wakeEvent = nullptr;
+    }
+    if (m_watchStopEvent) {
+        CloseHandle(m_watchStopEvent);
+        m_watchStopEvent = nullptr;
     }
 }
 
@@ -57,12 +64,18 @@ void FileIndexEngine::Start(const std::wstring& snapshotPath, std::function<void
     m_stopFlag.store(false);
     m_rebuildRequested.store(false);
     if (m_wakeEvent) ResetEvent(m_wakeEvent);
+    if (m_watchStopEvent) ResetEvent(m_watchStopEvent);
     m_worker = std::thread(&FileIndexEngine::WorkerMain, this, true);
+    m_watchThread = std::thread(&FileIndexEngine::RealtimeWatchMain, this);
 }
 
 void FileIndexEngine::Stop() {
     m_stopFlag.store(true);
     if (m_wakeEvent) SetEvent(m_wakeEvent);
+    if (m_watchStopEvent) SetEvent(m_watchStopEvent);
+    if (m_watchThread.joinable()) {
+        m_watchThread.join();
+    }
     if (m_worker.joinable()) {
         m_worker.join();
     }
@@ -86,10 +99,25 @@ IndexStatus FileIndexEngine::GetStatus() const {
             ? (L"后台刷新索引中...（已就绪 " + std::to_wstring(st.totalEntries) + L" 项）")
             : L"正在建立全盘文件索引...";
     } else {
-        st.statusText = std::wstring(st.usedMft ? L"NTFS MFT 极速索引 · " : L"目录快照索引 · ") +
-                        std::to_wstring(st.totalEntries) + L" 个文件/文件夹";
+        st.statusText = std::wstring(st.usedMft ? L"NTFS MFT + USN 实时索引 · " : L"目录快照 + 实时监听 · ") +
+                        std::to_wstring(st.totalEntries) + L" 项";
     }
     return st;
+}
+
+bool FileIndexEngine::IsPureAsciiAlphaNum(const std::wstring& s) {
+    if (s.empty()) return false;
+    for (wchar_t c : s) {
+        if (!((c >= L'a' && c <= L'z') || (c >= L'0' && c <= L'9'))) return false;
+    }
+    return true;
+}
+
+bool FileIndexEngine::HasNonAscii(const wchar_t* s, size_t len) {
+    for (size_t i = 0; i < len; ++i) {
+        if (s[i] >= 128) return true;
+    }
+    return false;
 }
 
 std::wstring FileIndexEngine::ToLowerFast(const std::wstring& s) {
@@ -221,16 +249,271 @@ void FileIndexEngine::WorkerMain(bool loadSnapshotFirst) {
         }
     }
 
-    // 常驻等待手动重建指令（每 10 分钟静默增量/刷新一次，平时 0 CPU）
+    // 常驻等待手动重建指令；管理员 MFT 模式下每 2 秒轻量检查 USN 日志，否则每 10 分钟静默刷新
+    int idleTicks = 0;
     while (!m_stopFlag.load()) {
         if (!m_wakeEvent) break;
-        DWORD wr = WaitForSingleObject(m_wakeEvent, 10 * 60 * 1000);
+        bool hasUsn = false;
+        {
+            std::lock_guard<std::mutex> lk(m_dataMutex);
+            hasUsn = m_data.usedMft && !m_data.usnVolumes.empty();
+        }
+        DWORD waitMs = hasUsn ? 2000 : (10 * 60 * 1000);
+        DWORD wr = WaitForSingleObject(m_wakeEvent, waitMs);
         if (m_stopFlag.load()) break;
         if (wr == WAIT_OBJECT_0 && m_rebuildRequested.exchange(false)) {
             runBuild();
+            idleTicks = 0;
         } else if (wr == WAIT_TIMEOUT) {
-            runBuild();
+            if (hasUsn) {
+                if (PollUsnChanges()) {
+                    runBuild();
+                    idleTicks = 0;
+                } else if (++idleTicks >= 300) {
+                    runBuild();
+                    idleTicks = 0;
+                }
+            } else {
+                runBuild();
+            }
         }
+    }
+}
+
+void FileIndexEngine::ApplyIncrementalAdd(const std::wstring& fullPath) {
+    if (fullPath.empty()) return;
+    size_t slash = fullPath.rfind(L'\\');
+    if (slash == std::wstring::npos || slash + 1 >= fullPath.size()) return;
+    std::wstring dirPath = (slash == 2 && fullPath[1] == L':') ? fullPath.substr(0, 3) : fullPath.substr(0, slash);
+    std::wstring name = fullPath.substr(slash + 1);
+    if (name.empty() || name.size() > 65535 || name[0] == L'$') return;
+
+    DWORD attrs = GetFileAttributesW(fullPath.c_str());
+    if (attrs == INVALID_FILE_ATTRIBUTES) return;
+    bool isDir = (attrs & FILE_ATTRIBUTE_DIRECTORY) != 0;
+    if (isDir && ShouldSkipDirName(name.c_str())) return;
+
+    std::wstring nameLow = ToLowerFast(name);
+    uint8_t driveIdx = (fullPath.size() >= 2 && fullPath[1] == L':')
+        ? static_cast<uint8_t>(towupper(fullPath[0]) - L'A') : 0;
+
+    std::lock_guard<std::mutex> lk(m_dataMutex);
+    uint32_t dirIdx = UINT32_MAX;
+    for (size_t i = m_data.dirs.size(); i > 0; --i) {
+        if (_wcsicmp(m_data.dirs[i - 1].c_str(), dirPath.c_str()) == 0) {
+            dirIdx = static_cast<uint32_t>(i - 1);
+            break;
+        }
+    }
+    if (dirIdx == UINT32_MAX) {
+        dirIdx = static_cast<uint32_t>(m_data.dirs.size());
+        m_data.dirs.push_back(dirPath);
+    }
+
+    // 若已存在同名条目则取消删除标记即可，避免重复
+    for (auto& e : m_data.entries) {
+        if (e.dirIdx == dirIdx && e.nameLen == name.size() &&
+            wmemcmp(m_data.nameLowerPool.data() + e.nameOffset, nameLow.data(), nameLow.size()) == 0) {
+            e.flags &= ~0x80u;
+            return;
+        }
+    }
+
+    Entry e;
+    e.dirIdx = dirIdx;
+    e.nameOffset = static_cast<uint32_t>(m_data.namePool.size());
+    e.nameLen = static_cast<uint16_t>(name.size());
+    FileCategory cat = isDir ? FileCategory::Other : ClassifyExtension(name.c_str(), name.size());
+    e.flags = static_cast<uint8_t>((isDir ? 1u : 0u) | (static_cast<uint8_t>(cat) << 1));
+    e.driveIdx = driveIdx;
+    m_data.namePool.insert(m_data.namePool.end(), name.begin(), name.end());
+    m_data.nameLowerPool.insert(m_data.nameLowerPool.end(), nameLow.begin(), nameLow.end());
+    m_data.entries.push_back(e);
+}
+
+void FileIndexEngine::ApplyIncrementalRemove(const std::wstring& fullPath) {
+    if (fullPath.empty()) return;
+    size_t slash = fullPath.rfind(L'\\');
+    if (slash == std::wstring::npos || slash + 1 >= fullPath.size()) return;
+    std::wstring dirPath = (slash == 2 && fullPath[1] == L':') ? fullPath.substr(0, 3) : fullPath.substr(0, slash);
+    std::wstring nameLow = ToLowerFast(fullPath.substr(slash + 1));
+
+    std::lock_guard<std::mutex> lk(m_dataMutex);
+    uint32_t dirIdx = UINT32_MAX;
+    for (size_t i = m_data.dirs.size(); i > 0; --i) {
+        if (_wcsicmp(m_data.dirs[i - 1].c_str(), dirPath.c_str()) == 0) {
+            dirIdx = static_cast<uint32_t>(i - 1);
+            break;
+        }
+    }
+    if (dirIdx == UINT32_MAX) return;
+    for (auto& e : m_data.entries) {
+        if (!e.IsDeleted() && e.dirIdx == dirIdx && e.nameLen == nameLow.size() &&
+            wmemcmp(m_data.nameLowerPool.data() + e.nameOffset, nameLow.data(), nameLow.size()) == 0) {
+            e.flags |= 0x80u;
+        }
+    }
+}
+
+bool FileIndexEngine::PollUsnChanges() {
+    std::vector<UsnVolumeState> vols;
+    {
+        std::lock_guard<std::mutex> lk(m_dataMutex);
+        vols = m_data.usnVolumes;
+    }
+    bool anyChanged = false;
+    for (auto& vs : vols) {
+        wchar_t volPath[16] = {};
+        swprintf_s(volPath, L"\\\\.\\%c:", vs.driveLetter);
+        HANDLE hVol = CreateFileW(volPath, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE,
+                                  nullptr, OPEN_EXISTING, 0, nullptr);
+        if (hVol == INVALID_HANDLE_VALUE) continue;
+
+        USN_JOURNAL_DATA_V0 jd = {};
+        DWORD ret = 0;
+        if (DeviceIoControl(hVol, FSCTL_QUERY_USN_JOURNAL, nullptr, 0, &jd, sizeof(jd), &ret, nullptr)) {
+            if (jd.UsnJournalID == vs.journalId && jd.NextUsn > vs.nextUsn) {
+                READ_USN_JOURNAL_DATA_V0 rjd = {};
+                rjd.StartUsn = vs.nextUsn;
+                rjd.ReasonMask = USN_REASON_FILE_CREATE | USN_REASON_FILE_DELETE |
+                                 USN_REASON_RENAME_OLD_NAME | USN_REASON_RENAME_NEW_NAME;
+                rjd.UsnJournalID = vs.journalId;
+                BYTE buf[16384] = {};
+                DWORD rBytes = 0;
+                if (DeviceIoControl(hVol, FSCTL_READ_USN_JOURNAL, &rjd, sizeof(rjd),
+                                    buf, sizeof(buf), &rBytes, nullptr) && rBytes > sizeof(USN)) {
+                    anyChanged = true;
+                }
+                vs.nextUsn = jd.NextUsn;
+            }
+        }
+        CloseHandle(hVol);
+    }
+    if (!anyChanged) {
+        std::lock_guard<std::mutex> lk(m_dataMutex);
+        m_data.usnVolumes = vols;
+    }
+    return anyChanged;
+}
+
+void FileIndexEngine::RealtimeWatchMain() {
+    SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
+
+    // 收集高频目录（桌面、下载、文档 + 非系统固定盘符根目录）进行低开销实时监控
+    std::vector<std::wstring> watchDirs;
+    auto addKnown = [&](REFKNOWNFOLDERID fid) {
+        PWSTR p = nullptr;
+        if (SUCCEEDED(SHGetKnownFolderPath(fid, 0, nullptr, &p)) && p) {
+            watchDirs.emplace_back(p);
+            CoTaskMemFree(p);
+        }
+    };
+    addKnown(FOLDERID_Desktop);
+    addKnown(FOLDERID_Downloads);
+    addKnown(FOLDERID_Documents);
+
+    DWORD mask = GetLogicalDrives();
+    for (int i = 0; i < 26 && watchDirs.size() < 12; ++i) {
+        if ((mask & (1u << i)) == 0) continue;
+        wchar_t letter = static_cast<wchar_t>(L'A' + i);
+        if (letter == L'C') continue; // C 盘通过上面高频用户目录监控，避免系统日志狂刷
+        wchar_t root[4] = { letter, L':', L'\\', L'\0' };
+        if (GetDriveTypeW(root) == DRIVE_FIXED) {
+            watchDirs.emplace_back(root);
+        }
+    }
+
+    struct WatchSlot {
+        std::wstring baseDir;
+        HANDLE hDir = INVALID_HANDLE_VALUE;
+        HANDLE hEvent = nullptr;
+        OVERLAPPED ov = {};
+        std::vector<BYTE> buf;
+    };
+
+    std::vector<WatchSlot> slots;
+    slots.reserve(watchDirs.size());
+    std::vector<HANDLE> waitHandles;
+    waitHandles.push_back(m_watchStopEvent);
+
+    for (const auto& dir : watchDirs) {
+        HANDLE hDir = CreateFileW(dir.c_str(), FILE_LIST_DIRECTORY,
+                                  FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                                  nullptr, OPEN_EXISTING,
+                                  FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OVERLAPPED, nullptr);
+        if (hDir == INVALID_HANDLE_VALUE) continue;
+        HANDLE hEvt = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+        if (!hEvt) { CloseHandle(hDir); continue; }
+
+        WatchSlot ws;
+        ws.baseDir = dir;
+        ws.hDir = hDir;
+        ws.hEvent = hEvt;
+        ws.ov.hEvent = hEvt;
+        ws.buf.resize(16384);
+        slots.push_back(std::move(ws));
+    }
+
+    auto armSlot = [](WatchSlot& s) -> bool {
+        ResetEvent(s.hEvent);
+        s.ov = {};
+        s.ov.hEvent = s.hEvent;
+        return ReadDirectoryChangesW(
+            s.hDir, s.buf.data(), static_cast<DWORD>(s.buf.size()), TRUE,
+            FILE_NOTIFY_CHANGE_FILE_NAME | FILE_NOTIFY_CHANGE_DIR_NAME,
+            nullptr, &s.ov, nullptr) != FALSE;
+    };
+
+    for (auto& s : slots) {
+        if (armSlot(s)) {
+            waitHandles.push_back(s.hEvent);
+        }
+    }
+
+    while (!m_stopFlag.load() && waitHandles.size() > 1) {
+        DWORD wr = WaitForMultipleObjects(static_cast<DWORD>(waitHandles.size()), waitHandles.data(), FALSE, INFINITE);
+        if (m_stopFlag.load() || wr == WAIT_OBJECT_0 || wr == WAIT_FAILED) break;
+
+        size_t handleIdx = static_cast<size_t>(wr - WAIT_OBJECT_0);
+        if (handleIdx == 0 || handleIdx >= waitHandles.size()) continue;
+
+        HANDLE firedEvt = waitHandles[handleIdx];
+        for (auto& s : slots) {
+            if (s.hEvent != firedEvt) continue;
+            DWORD bytes = 0;
+            if (GetOverlappedResult(s.hDir, &s.ov, &bytes, FALSE) && bytes > 0) {
+                bool touched = false;
+                size_t off = 0;
+                while (off < bytes) {
+                    auto* info = reinterpret_cast<const FILE_NOTIFY_INFORMATION*>(s.buf.data() + off);
+                    std::wstring rel(info->FileName, info->FileNameLength / sizeof(wchar_t));
+                    std::wstring full = s.baseDir;
+                    if (!full.empty() && full.back() != L'\\') full.push_back(L'\\');
+                    full += rel;
+
+                    if (info->Action == FILE_ACTION_ADDED || info->Action == FILE_ACTION_RENAMED_NEW_NAME) {
+                        ApplyIncrementalAdd(full);
+                        touched = true;
+                    } else if (info->Action == FILE_ACTION_REMOVED || info->Action == FILE_ACTION_RENAMED_OLD_NAME) {
+                        ApplyIncrementalRemove(full);
+                        touched = true;
+                    }
+                    if (info->NextEntryOffset == 0) break;
+                    off += info->NextEntryOffset;
+                }
+                if (touched && !m_stopFlag.load() && m_onUpdated) {
+                    m_onUpdated();
+                }
+            }
+            armSlot(s);
+            break;
+        }
+    }
+
+    for (auto& s : slots) {
+        CancelIo(s.hDir);
+        CloseHandle(s.hDir);
+        CloseHandle(s.hEvent);
     }
 }
 
@@ -408,6 +691,7 @@ bool FileIndexEngine::TryIndexVolumeMft(wchar_t driveLetter, IndexData& outData)
         if (outData.dirs[parentIdx].find(L"\\WinSxS") != std::wstring::npos) continue;
         appendEntry(parentIdx, f.name, false);
     }
+    outData.usnVolumes.push_back({ driveLetter, journalData.UsnJournalID, journalData.NextUsn });
     return true;
 }
 
@@ -691,6 +975,7 @@ void FileIndexEngine::Search(const std::wstring& rawQuery,
         }
 
         const Entry& e = m_data.entries[i];
+        if (e.IsDeleted()) continue;
         bool isDir = e.IsDir();
         FileCategory cat = e.Category();
 
@@ -727,13 +1012,24 @@ void FileIndexEngine::Search(const std::wstring& rawQuery,
                     }
                     score += 40;
                 } else {
-                    if (!ContainsLower(nameLow, nameLen, tk.c_str(), tk.size())) {
+                    if (ContainsLower(nameLow, nameLen, tk.c_str(), tk.size())) {
+                        if (nameLen == tk.size()) score += 120;
+                        else if (wmemcmp(nameLow, tk.c_str(), tk.size()) == 0) score += 80;
+                        else score += 30;
+                    } else if (IsPureAsciiAlphaNum(tk) && HasNonAscii(nameLow, nameLen)) {
+                        // 中文文件名拼音首字母匹配（如 wx -> 微信.exe, jtb -> 剪贴板）
+                        std::wstring origName(m_data.namePool.data() + e.nameOffset, nameLen);
+                        std::wstring py = sonic::PinyinHelper::GetInitialsLower(origName);
+                        if (ContainsLower(py.c_str(), py.size(), tk.c_str(), tk.size())) {
+                            score += (py.rfind(tk, 0) == 0) ? 55 : 22;
+                        } else {
+                            matchedAll = false;
+                            break;
+                        }
+                    } else {
                         matchedAll = false;
                         break;
                     }
-                    if (nameLen == tk.size()) score += 120;
-                    else if (wmemcmp(nameLow, tk.c_str(), tk.size()) == 0) score += 80;
-                    else score += 30;
                 }
             }
             if (!matchedAll) continue;

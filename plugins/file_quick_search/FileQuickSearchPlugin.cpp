@@ -49,7 +49,55 @@ HWND g_hwnd = nullptr;
 HWND g_editHwnd = nullptr;
 WNDPROC g_origEditProc = nullptr;
 HFONT g_editFont = nullptr;
+HBRUSH g_editBgBrush = nullptr;
 UINT g_dpi = 96;
+bool g_isDark = false;
+uint8_t g_alpha = 255;
+
+struct FqsPalette {
+    uint32_t bg, headerBg, border, textPrimary, textMuted, accent;
+    uint32_t tabActiveBg, tabHoverBg, rowSelBg, rowHoverBg, rowLine;
+    uint32_t editBg, previewBg, closeHoverBg, closeHoverFg, btnHoverBg;
+};
+
+FqsPalette GetFqsPalette() {
+    if (g_isDark) {
+        return {
+            0x1E2025, 0x252830, 0x3A3F4B, 0xF3F4F6, 0x9CA3AF, 0x60A5FA,
+            0x1E3A5F, 0x2D313B, 0x233857, 0x2A2E38, 0x2A2E37,
+            0x272B34, 0x1A1C21, 0x4C1D24, 0xF87171, 0x313642
+        };
+    }
+    return {
+        0xFFFFFF, 0xF7F8FA, 0xE5E7EB, 0x111827, 0x64748B, 0x2563EB,
+        0xEBF3FF, 0xF3F4F6, 0xE6F0FF, 0xF3F6FA, 0xF1F5F9,
+        0xFFFFFF, 0xFAFBFD, 0xFEE2E2, 0xDC2626, 0xECEFF4
+    };
+}
+
+void SyncAppearanceFromHost() {
+    if (g_host.GetAppearance) {
+        BOOL dk = FALSE;
+        uint8_t al = 255;
+        g_host.GetAppearance(&dk, &al);
+        g_isDark = (dk != FALSE);
+        g_alpha = al;
+    }
+}
+
+void ApplyWindowAppearance(HWND hwnd) {
+    if (!hwnd || !IsWindow(hwnd)) return;
+    LONG_PTR ex = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
+    if (!(ex & WS_EX_LAYERED)) {
+        SetWindowLongPtrW(hwnd, GWL_EXSTYLE, ex | WS_EX_LAYERED);
+    }
+    SetLayeredWindowAttributes(hwnd, 0, g_alpha, LWA_ALPHA);
+    if (g_editBgBrush) { DeleteObject(g_editBgBrush); g_editBgBrush = nullptr; }
+    InvalidateRect(hwnd, nullptr, TRUE);
+    if (g_editHwnd && IsWindow(g_editHwnd)) {
+        InvalidateRect(g_editHwnd, nullptr, TRUE);
+    }
+}
 
 // 查询与结果状态
 std::wstring g_queryText;
@@ -356,6 +404,10 @@ void ReleaseWindowD2DResources() {
         DeleteObject(g_editFont);
         g_editFont = nullptr;
     }
+    if (g_editBgBrush) {
+        DeleteObject(g_editBgBrush);
+        g_editBgBrush = nullptr;
+    }
 }
 
 void CloseSearchWindow() {
@@ -490,16 +542,17 @@ void PaintWindow(HWND hwnd) {
     float listTop = ListTopDip();
     float listBottom = h - kStatusBarH;
 
+    FqsPalette pal = GetFqsPalette();
     g_rt->BeginDraw();
-    g_rt->Clear(Hex(0xFFFFFF));
+    g_rt->Clear(Hex(pal.bg));
 
     // 1. 顶部标题栏
-    g_brush->SetColor(Hex(0xF7F8FA));
+    g_brush->SetColor(Hex(pal.headerBg));
     g_rt->FillRectangle(D2D1::RectF(0, 0, w, kTitleH), g_brush.Get());
-    g_brush->SetColor(Hex(0xE8EAF0));
+    g_brush->SetColor(Hex(pal.border));
     g_rt->DrawLine(D2D1::Point2F(0, kTitleH - 0.5f), D2D1::Point2F(w, kTitleH - 0.5f), g_brush.Get(), 1.0f);
 
-    g_brush->SetColor(Hex(0x1F2937));
+    g_brush->SetColor(Hex(pal.textPrimary));
     const wchar_t* titleTxt = L"文件快搜";
     g_rt->DrawTextW(titleTxt, static_cast<UINT32>(wcslen(titleTxt)), g_fmtTitle.Get(),
                     D2D1::RectF(14, 0, 160, kTitleH), g_brush.Get());
@@ -510,42 +563,42 @@ void PaintWindow(HWND hwnd) {
     g_rcPreviewToggle = D2D1::RectF(w - 188, 6, w - 122, kTitleH - 6);
 
     if (g_previewOpen || g_hoverPreviewBtn) {
-        g_brush->SetColor(Hex(g_previewOpen ? 0xEBF3FF : 0xECEFF4));
+        g_brush->SetColor(Hex(g_previewOpen ? pal.tabActiveBg : pal.btnHoverBg));
         g_rt->FillRoundedRectangle(D2D1::RoundedRect(g_rcPreviewToggle, 5, 5), g_brush.Get());
     }
-    g_brush->SetColor(Hex(g_previewOpen ? 0x2563EB : 0x4B5563));
+    g_brush->SetColor(Hex(g_previewOpen ? pal.accent : pal.textMuted));
     const wchar_t* prevLbl = g_previewOpen ? L"预览:开" : L"预览";
     g_rt->DrawTextW(prevLbl, static_cast<UINT32>(wcslen(prevLbl)), g_fmtCenter.Get(), g_rcPreviewToggle, g_brush.Get());
 
     if (g_hoverRebuild) {
-        g_brush->SetColor(Hex(0xECEFF4));
+        g_brush->SetColor(Hex(pal.btnHoverBg));
         g_rt->FillRoundedRectangle(D2D1::RoundedRect(g_rcRebuildBtn, 5, 5), g_brush.Get());
     }
-    g_brush->SetColor(Hex(0x2563EB));
+    g_brush->SetColor(Hex(pal.accent));
     const wchar_t* rebLbl = L"重建索引";
     g_rt->DrawTextW(rebLbl, static_cast<UINT32>(wcslen(rebLbl)), g_fmtCenter.Get(), g_rcRebuildBtn, g_brush.Get());
 
     if (g_hoverClose) {
-        g_brush->SetColor(Hex(0xFEE2E2));
+        g_brush->SetColor(Hex(pal.closeHoverBg));
         g_rt->FillRoundedRectangle(D2D1::RoundedRect(g_rcCloseBtn, 5, 5), g_brush.Get());
     }
     float cx = (g_rcCloseBtn.left + g_rcCloseBtn.right) * 0.5f;
     float cy = (g_rcCloseBtn.top + g_rcCloseBtn.bottom) * 0.5f;
-    g_brush->SetColor(Hex(g_hoverClose ? 0xDC2626 : 0x6B7280));
+    g_brush->SetColor(Hex(g_hoverClose ? pal.closeHoverFg : pal.textMuted));
     g_rt->DrawLine(D2D1::Point2F(cx - 4.5f, cy - 4.5f), D2D1::Point2F(cx + 4.5f, cy + 4.5f), g_brush.Get(), 1.4f);
     g_rt->DrawLine(D2D1::Point2F(cx + 4.5f, cy - 4.5f), D2D1::Point2F(cx - 4.5f, cy + 4.5f), g_brush.Get(), 1.4f);
 
     // 2. 搜索框圆角外壳 + 右侧 .* 正则开关
     D2D1_RECT_F searchCapsule = D2D1::RectF(12, kTitleH + 6, w - 50, kTitleH + kSearchBarH - 6);
-    g_brush->SetColor(Hex(0xFFFFFF));
+    g_brush->SetColor(Hex(pal.editBg));
     g_rt->FillRoundedRectangle(D2D1::RoundedRect(searchCapsule, 8, 8), g_brush.Get());
-    g_brush->SetColor(Hex(0xCBD5E1));
+    g_brush->SetColor(Hex(pal.border));
     g_rt->DrawRoundedRectangle(D2D1::RoundedRect(searchCapsule, 8, 8), g_brush.Get(), 1.0f);
 
     g_rcRegexBtn = D2D1::RectF(w - 44, kTitleH + 6, w - 12, kTitleH + kSearchBarH - 6);
-    g_brush->SetColor(Hex(g_useRegex ? 0x2563EB : (g_hoverRegex ? 0xE5E7EB : 0xF3F4F6)));
+    g_brush->SetColor(Hex(g_useRegex ? pal.accent : (g_hoverRegex ? pal.btnHoverBg : pal.tabHoverBg)));
     g_rt->FillRoundedRectangle(D2D1::RoundedRect(g_rcRegexBtn, 7, 7), g_brush.Get());
-    g_brush->SetColor(Hex(g_useRegex ? 0xFFFFFF : 0x4B5563));
+    g_brush->SetColor(Hex(g_useRegex ? 0xFFFFFF : pal.textMuted));
     g_rt->DrawTextW(L".*", 2, g_fmtCenter.Get(), g_rcRegexBtn, g_brush.Get());
 
     // 3. 分类标签栏
@@ -559,18 +612,18 @@ void PaintWindow(HWND hwnd) {
         bool active = (static_cast<int>(g_filterMode) == i);
         bool hovered = (g_hoverTab == i);
         if (active || hovered) {
-            g_brush->SetColor(Hex(active ? 0xEBF3FF : 0xF3F4F6));
+            g_brush->SetColor(Hex(active ? pal.tabActiveBg : pal.tabHoverBg));
             g_rt->FillRoundedRectangle(D2D1::RoundedRect(g_tabRects[i], 6, 6), g_brush.Get());
         }
-        g_brush->SetColor(Hex(active ? 0x2563EB : 0x4B5563));
+        g_brush->SetColor(Hex(active ? pal.accent : pal.textMuted));
         g_rt->DrawTextW(tabs[i], static_cast<UINT32>(wcslen(tabs[i])), g_fmtCenter.Get(), g_tabRects[i], g_brush.Get());
     }
 
     // 4. 列头（名称 / 路径 / 大小 / 修改时间）
     float hdrY = kTitleH + kSearchBarH + kTabBarH;
-    g_brush->SetColor(Hex(0xF8FAFC));
+    g_brush->SetColor(Hex(pal.headerBg));
     g_rt->FillRectangle(D2D1::RectF(0, hdrY, listRight, hdrY + kColHeaderH), g_brush.Get());
-    g_brush->SetColor(Hex(0xE5E7EB));
+    g_brush->SetColor(Hex(pal.border));
     g_rt->DrawLine(D2D1::Point2F(0, hdrY + 0.5f), D2D1::Point2F(w, hdrY + 0.5f), g_brush.Get(), 1.0f);
     g_rt->DrawLine(D2D1::Point2F(0, listTop - 0.5f), D2D1::Point2F(listRight, listTop - 0.5f), g_brush.Get(), 1.0f);
 
@@ -590,7 +643,7 @@ void PaintWindow(HWND hwnd) {
         if (g_hasManualSort && static_cast<int>(g_sortCol) == c) {
             lbl += g_sortAsc ? L" ▲" : L" ▼";
         }
-        g_brush->SetColor(Hex(0x64748B));
+        g_brush->SetColor(Hex(pal.textMuted));
         D2D1_RECT_F r = g_colRects[c];
         r.left += (c == 0 ? 14.0f : 6.0f);
         r.right -= 6.0f;
@@ -604,8 +657,8 @@ void PaintWindow(HWND hwnd) {
         fqs::IndexStatus st = g_engine.GetStatus();
         std::wstring tip = st.totalEntries == 0
             ? L"正在后台建立文件索引，请稍候几秒..."
-            : L"没有找到匹配的文件（支持多关键字空格分隔、* ? 通配符、目录 # 文件名）";
-        g_brush->SetColor(Hex(0x94A3B8));
+            : L"没有找到匹配的文件（支持多关键字、拼音首字母、* ? 通配符、目录 # 文件名）";
+        g_brush->SetColor(Hex(pal.textMuted));
         g_rt->DrawTextW(tip.c_str(), static_cast<UINT32>(tip.size()), g_fmtBody.Get(),
                         D2D1::RectF(18, listTop + 20, listRight - 18, listTop + 50), g_brush.Get());
     } else {
@@ -621,7 +674,7 @@ void PaintWindow(HWND hwnd) {
             bool sel = (i == g_selectedRow);
             bool hov = (i == g_hoverRow);
             if (sel || hov) {
-                g_brush->SetColor(Hex(sel ? 0xE6F0FF : 0xF3F6FA));
+                g_brush->SetColor(Hex(sel ? pal.rowSelBg : pal.rowHoverBg));
                 g_rt->FillRectangle(D2D1::RectF(0, y, listRight, y + kRowH), g_brush.Get());
             }
 
@@ -635,12 +688,12 @@ void PaintWindow(HWND hwnd) {
             }
 
             // 名称
-            g_brush->SetColor(Hex(0x111827));
+            g_brush->SetColor(Hex(pal.textPrimary));
             g_rt->DrawTextW(hit.name.c_str(), static_cast<UINT32>(hit.name.size()), g_fmtBody.Get(),
                             D2D1::RectF(34.0f, y, g_colRects[0].right - 6.0f, y + kRowH), g_brush.Get());
 
             // 路径
-            g_brush->SetColor(Hex(0x6B7280));
+            g_brush->SetColor(Hex(pal.textMuted));
             g_rt->DrawTextW(hit.dirPath.c_str(), static_cast<UINT32>(hit.dirPath.size()), g_fmtMeta.Get(),
                             D2D1::RectF(g_colRects[1].left + 6.0f, y, g_colRects[1].right - 6.0f, y + kRowH), g_brush.Get());
 
@@ -652,7 +705,7 @@ void PaintWindow(HWND hwnd) {
             g_rt->DrawTextW(hit.timeText.c_str(), static_cast<UINT32>(hit.timeText.size()), g_fmtMeta.Get(),
                             D2D1::RectF(g_colRects[3].left + 6.0f, y, g_colRects[3].right - 10.0f, y + kRowH), g_brush.Get());
 
-            g_brush->SetColor(Hex(0xF1F5F9));
+            g_brush->SetColor(Hex(pal.rowLine));
             g_rt->DrawLine(D2D1::Point2F(12, y + kRowH - 0.5f), D2D1::Point2F(listRight - 10, y + kRowH - 0.5f),
                            g_brush.Get(), 0.8f);
         }
@@ -664,7 +717,7 @@ void PaintWindow(HWND hwnd) {
             float thumbH = std::max(24.0f, viewH * (viewH / contentH));
             float maxScroll = contentH - viewH;
             float thumbY = listTop + (viewH - thumbH) * (g_scrollY / std::max(1.0f, maxScroll));
-            g_brush->SetColor(Hex(0xCBD5E1));
+            g_brush->SetColor(Hex(pal.border));
             g_rt->FillRoundedRectangle(D2D1::RoundedRect(
                 D2D1::RectF(listRight - 7, thumbY, listRight - 2, thumbY + thumbH), 2.5f, 2.5f), g_brush.Get());
         }
@@ -673,9 +726,9 @@ void PaintWindow(HWND hwnd) {
 
     // 6. 右侧快速预览面板（QuickLook）
     if (g_previewOpen && w > 540.0f) {
-        g_brush->SetColor(Hex(0xFAFBFD));
+        g_brush->SetColor(Hex(pal.previewBg));
         g_rt->FillRectangle(D2D1::RectF(listRight, hdrY, w, listBottom), g_brush.Get());
-        g_brush->SetColor(Hex(0xE5E7EB));
+        g_brush->SetColor(Hex(pal.border));
         g_rt->DrawLine(D2D1::Point2F(listRight + 0.5f, hdrY), D2D1::Point2F(listRight + 0.5f, listBottom),
                        g_brush.Get(), 1.0f);
 
@@ -696,7 +749,7 @@ void PaintWindow(HWND hwnd) {
             py += dh + 12.0f;
         }
         if (!g_previewText.empty()) {
-            g_brush->SetColor(Hex(0x334155));
+            g_brush->SetColor(Hex(pal.textPrimary));
             g_rt->DrawTextW(g_previewText.c_str(), static_cast<UINT32>(g_previewText.size()), g_fmtCode.Get(),
                             D2D1::RectF(listRight + 12, py, w - 12, listBottom - 10), g_brush.Get());
         }
@@ -704,9 +757,9 @@ void PaintWindow(HWND hwnd) {
     }
 
     // 7. 底部状态栏
-    g_brush->SetColor(Hex(0xF8FAFC));
+    g_brush->SetColor(Hex(pal.headerBg));
     g_rt->FillRectangle(D2D1::RectF(0, listBottom, w, h), g_brush.Get());
-    g_brush->SetColor(Hex(0xE5E7EB));
+    g_brush->SetColor(Hex(pal.border));
     g_rt->DrawLine(D2D1::Point2F(0, listBottom + 0.5f), D2D1::Point2F(w, listBottom + 0.5f), g_brush.Get(), 1.0f);
 
     fqs::IndexStatus st = g_engine.GetStatus();
@@ -714,12 +767,12 @@ void PaintWindow(HWND hwnd) {
     swprintf_s(msBuf, L"%.1f ms", g_lastSearchMs);
     std::wstring status = st.statusText + L"   |   匹配 " + std::to_wstring(g_hits.size()) +
                           L" 条 (" + msBuf + L")   |   Enter 打开 · Ctrl+Enter 定位 · F3 预览";
-    g_brush->SetColor(Hex(0x64748B));
+    g_brush->SetColor(Hex(pal.textMuted));
     g_rt->DrawTextW(status.c_str(), static_cast<UINT32>(status.size()), g_fmtMeta.Get(),
                     D2D1::RectF(12, listBottom, w - 12, h), g_brush.Get());
 
     // 外边框
-    g_brush->SetColor(Hex(0xCBD5E1));
+    g_brush->SetColor(Hex(pal.border));
     g_rt->DrawRectangle(D2D1::RectF(0.5f, 0.5f, w - 0.5f, h - 0.5f), g_brush.Get(), 1.0f);
 
     if (g_rt->EndDraw() == D2DERR_RECREATE_TARGET) {
@@ -850,6 +903,21 @@ LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) 
     case kMsgIndexUpdated:
         RunSearchNow();
         return 0;
+    case SONIC_PLUGIN_MSG_APPEARANCE_CHANGED:
+        g_isDark = (wParam != 0);
+        g_alpha = static_cast<uint8_t>(lParam < 60 ? 60 : (lParam > 255 ? 255 : lParam));
+        ApplyWindowAppearance(hwnd);
+        return 0;
+    case WM_CTLCOLOREDIT: {
+        HDC hdc = reinterpret_cast<HDC>(wParam);
+        FqsPalette pal = GetFqsPalette();
+        COLORREF bgCol = RGB((pal.editBg >> 16) & 0xFF, (pal.editBg >> 8) & 0xFF, pal.editBg & 0xFF);
+        COLORREF fgCol = RGB((pal.textPrimary >> 16) & 0xFF, (pal.textPrimary >> 8) & 0xFF, pal.textPrimary & 0xFF);
+        SetBkColor(hdc, bgCol);
+        SetTextColor(hdc, fgCol);
+        if (!g_editBgBrush) g_editBgBrush = CreateSolidBrush(bgCol);
+        return reinterpret_cast<LRESULT>(g_editBgBrush);
+    }
     case WM_COMMAND:
         if (LOWORD(wParam) == kSearchEditId && HIWORD(wParam) == EN_CHANGE && g_editHwnd) {
             int len = GetWindowTextLengthW(g_editHwnd);
@@ -1145,14 +1213,16 @@ void ShowOrToggleWindow(HWND hostHwnd) {
     wc.lpszClassName = kWndClass;
     RegisterClassExW(&wc);
 
+    SyncAppearanceFromHost();
     // 独立无 owner 窗口（绝不把主进程 HWND 设为 owner，避免跨进程 AttachThreadInput 牵连主程序）
     g_hwnd = CreateWindowExW(
-        WS_EX_TOPMOST | WS_EX_TOOLWINDOW,
+        WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_LAYERED,
         kWndClass, L"文件快搜",
         WS_POPUP | WS_CLIPCHILDREN,
         x, y, wPx, hPx,
         nullptr, nullptr, g_hInst, nullptr);
     if (!g_hwnd) return;
+    SetLayeredWindowAttributes(g_hwnd, 0, g_alpha, LWA_ALPHA);
 
     // 再次用窗口自身 DPI 校准（多屏不同缩放场景）
     if (HMODULE hUser32 = GetModuleHandleW(L"user32.dll")) {

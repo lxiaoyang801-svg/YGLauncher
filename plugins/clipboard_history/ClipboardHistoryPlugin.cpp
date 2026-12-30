@@ -83,7 +83,51 @@ HWND g_popupHwnd = nullptr;
 HWND g_searchHwnd = nullptr;
 WNDPROC g_origSearchProc = nullptr;
 HFONT g_searchFont = nullptr;
+HBRUSH g_searchBgBrush = nullptr;
 HWND g_prevForegroundHwnd = nullptr;
+bool g_isDark = false;
+uint8_t g_alpha = 255;
+
+struct ClipPalette {
+    uint32_t bg, headerBg, border, textPrimary, textMuted, accent;
+    uint32_t tabActiveBg, tabHoverBg, cardHoverBg, cardSelBg, mergeSelBg, rowLine;
+    uint32_t editBg, closeHoverBg, closeHoverFg, badgeBg, mergeBarBg;
+};
+
+ClipPalette GetClipPalette() {
+    if (g_isDark) {
+        return {
+            0x1E2025, 0x252830, 0x3A3F4B, 0xF3F4F6, 0x9CA3AF, 0x60A5FA,
+            0x1E3A5F, 0x2D313B, 0x2A2E38, 0x252A34, 0x1E3A5F, 0x2A2E37,
+            0x272B34, 0x4C1D24, 0xF87171, 0x313642, 0x222733
+        };
+    }
+    return {
+        0xFFFFFF, 0xF7F7F7, 0xEAEAEA, 0x1F1F1F, 0x888888, 0x2563EB,
+        0xEBF3FF, 0xF3F4F6, 0xF1F5FA, 0xF6F8FB, 0xE0EEFF, 0xF2F2F2,
+        0xFFFFFF, 0xFEE2E2, 0xDC2626, 0xEDEDED, 0xF5F8FF
+    };
+}
+
+void SyncClipAppearanceFromHost() {
+    if (g_host.GetAppearance) {
+        BOOL dk = FALSE;
+        uint8_t al = 255;
+        g_host.GetAppearance(&dk, &al);
+        g_isDark = (dk != FALSE);
+        g_alpha = al;
+    }
+}
+
+void ApplyClipAppearance(HWND hwnd) {
+    if (!hwnd || !IsWindow(hwnd)) return;
+    LONG_PTR ex = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
+    if (!(ex & WS_EX_LAYERED)) SetWindowLongPtrW(hwnd, GWL_EXSTYLE, ex | WS_EX_LAYERED);
+    SetLayeredWindowAttributes(hwnd, 0, g_alpha, LWA_ALPHA);
+    if (g_searchBgBrush) { DeleteObject(g_searchBgBrush); g_searchBgBrush = nullptr; }
+    InvalidateRect(hwnd, nullptr, TRUE);
+    if (g_searchHwnd && IsWindow(g_searchHwnd)) InvalidateRect(g_searchHwnd, nullptr, TRUE);
+}
 
 uint64_t g_nextRecordId = 1;
 std::vector<ClipRecord> g_records;
@@ -853,6 +897,10 @@ void ReleasePopupResources() {
         DeleteObject(g_searchFont);
         g_searchFont = nullptr;
     }
+    if (g_searchBgBrush) {
+        DeleteObject(g_searchBgBrush);
+        g_searchBgBrush = nullptr;
+    }
     g_hoverClose = false;
     g_hoverRow = -1;
     g_hoverTab = -1;
@@ -994,36 +1042,37 @@ void PaintPopup(HWND hwnd) {
     bool showMergeBar = g_multiSelectedIds.size() >= 2;
     float listBottom = showMergeBar ? (h - kMergeBarH) : h;
 
+    ClipPalette pal = GetClipPalette();
     g_rt->BeginDraw();
-    g_rt->Clear(Hex(0xFFFFFF));
+    g_rt->Clear(Hex(pal.bg));
 
     // 1. 顶部标题栏
-    g_brush->SetColor(Hex(0xF7F7F7));
+    g_brush->SetColor(Hex(pal.headerBg));
     g_rt->FillRectangle(D2D1::RectF(0, 0, w, kHeaderH), g_brush.Get());
-    g_brush->SetColor(Hex(0xEAEAEA));
+    g_brush->SetColor(Hex(pal.border));
     g_rt->DrawLine(D2D1::Point2F(0, kHeaderH - 0.5f), D2D1::Point2F(w, kHeaderH - 0.5f), g_brush.Get(), 1.0f);
 
     std::wstring title = L"剪切板 · " + std::to_wstring(g_filteredIndices.size()) + L" 条";
-    g_brush->SetColor(Hex(0x1F1F1F));
+    g_brush->SetColor(Hex(pal.textPrimary));
     g_rt->DrawTextW(title.c_str(), static_cast<UINT32>(title.size()), g_fmtTitle.Get(),
                     D2D1::RectF(12, 0, w - 122, kHeaderH), g_brush.Get());
 
     // 右上角清空/清空回收站按钮
     const wchar_t* clearLabel = (g_activeTab == FilterTab::Trash) ? L"清空回收站" : L"清空非置顶";
     g_rcClearBtn = D2D1::RectF(w - 116, 6, w - 40, kHeaderH - 6);
-    g_brush->SetColor(Hex(0x2563EB));
+    g_brush->SetColor(Hex(pal.accent));
     g_rt->DrawTextW(clearLabel, static_cast<UINT32>(wcslen(clearLabel)), g_fmtTab.Get(), g_rcClearBtn, g_brush.Get());
 
     // 右上角关闭按钮 ×
     g_rcCloseBtn = D2D1::RectF(w - 34, 5, w - 8, kHeaderH - 5);
     if (g_hoverClose) {
-        g_brush->SetColor(Hex(0xFEE2E2));
+        g_brush->SetColor(Hex(pal.closeHoverBg));
         g_rt->FillRoundedRectangle(D2D1::RoundedRect(g_rcCloseBtn, 5.0f, 5.0f), g_brush.Get());
     }
     float cx = (g_rcCloseBtn.left + g_rcCloseBtn.right) * 0.5f;
     float cy = (g_rcCloseBtn.top + g_rcCloseBtn.bottom) * 0.5f;
     float cr = 4.5f;
-    g_brush->SetColor(Hex(g_hoverClose ? 0xDC2626 : 0x666666));
+    g_brush->SetColor(Hex(g_hoverClose ? pal.closeHoverFg : pal.textMuted));
     g_rt->DrawLine(D2D1::Point2F(cx - cr, cy - cr), D2D1::Point2F(cx + cr, cy + cr), g_brush.Get(), 1.4f);
     g_rt->DrawLine(D2D1::Point2F(cx + cr, cy - cr), D2D1::Point2F(cx - cr, cy + cr), g_brush.Get(), 1.4f);
 
@@ -1037,21 +1086,21 @@ void PaintPopup(HWND hwnd) {
         bool active = (static_cast<int>(g_activeTab) == i);
         bool hovered = (g_hoverTab == i);
         if (active || hovered) {
-            g_brush->SetColor(Hex(active ? 0xEBF3FF : 0xF3F4F6));
+            g_brush->SetColor(Hex(active ? pal.tabActiveBg : pal.tabHoverBg));
             g_rt->FillRoundedRectangle(D2D1::RoundedRect(g_tabRects[i], 6.0f, 6.0f), g_brush.Get());
         }
-        g_brush->SetColor(Hex(active ? 0x2563EB : (i == 5 ? 0x996666 : 0x666666)));
+        g_brush->SetColor(Hex(active ? pal.accent : (i == 5 ? 0xD97777 : pal.textMuted)));
         g_rt->DrawTextW(tabLabels[i], static_cast<UINT32>(wcslen(tabLabels[i])),
                         g_fmtTab.Get(), g_tabRects[i], g_brush.Get());
     }
-    g_brush->SetColor(Hex(0xEFEFEF));
+    g_brush->SetColor(Hex(pal.border));
     g_rt->DrawLine(D2D1::Point2F(0, kListTop - 0.5f), D2D1::Point2F(w, kListTop - 0.5f), g_brush.Get(), 1.0f);
 
     // 3. 历史列表区域
     g_rt->PushAxisAlignedClip(D2D1::RectF(0, kListTop, w, listBottom), D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
 
     if (g_filteredIndices.empty()) {
-        g_brush->SetColor(Hex(0x9A9A9A));
+        g_brush->SetColor(Hex(pal.textMuted));
         const wchar_t* emptyTip = (g_activeTab == FilterTab::Trash)
             ? L"回收站为空（删除的记录会暂存于此）"
             : L"暂无记录（复制文本、截图或文件将自动收录）";
@@ -1069,12 +1118,12 @@ void PaintPopup(HWND hwnd) {
 
             D2D1_RECT_F card = D2D1::RectF(8, y + 3, w - 8, y + kRowH - 3);
             if (mergeOrd > 0) {
-                g_brush->SetColor(Hex(0xE0EEFF));
+                g_brush->SetColor(Hex(pal.mergeSelBg));
                 g_rt->FillRoundedRectangle(D2D1::RoundedRect(card, 7, 7), g_brush.Get());
-                g_brush->SetColor(Hex(0x3B82F6));
+                g_brush->SetColor(Hex(pal.accent));
                 g_rt->DrawRoundedRectangle(D2D1::RoundedRect(card, 7, 7), g_brush.Get(), 1.0f);
             } else if (isHover || isSel) {
-                g_brush->SetColor(Hex(isHover ? 0xF1F5FA : 0xF6F8FB));
+                g_brush->SetColor(Hex(isHover ? pal.cardHoverBg : pal.cardSelBg));
                 g_rt->FillRoundedRectangle(D2D1::RoundedRect(card, 7, 7), g_brush.Get());
             }
 
@@ -1082,7 +1131,7 @@ void PaintPopup(HWND hwnd) {
             float contentX = 16.0f;
             if (mergeOrd > 0) {
                 D2D1_RECT_F br = D2D1::RectF(14, y + 19, 32, y + 37);
-                g_brush->SetColor(Hex(0x2563EB));
+                g_brush->SetColor(Hex(pal.accent));
                 g_rt->FillRoundedRectangle(D2D1::RoundedRect(br, 9, 9), g_brush.Get());
                 std::wstring ord = std::to_wstring(mergeOrd);
                 g_brush->SetColor(Hex(0xFFFFFF));
@@ -1090,10 +1139,10 @@ void PaintPopup(HWND hwnd) {
                 contentX = 38.0f;
             } else if (i < 9 && g_activeTab != FilterTab::Trash) {
                 D2D1_RECT_F br = D2D1::RectF(14, y + 20, 30, y + 36);
-                g_brush->SetColor(Hex(0xEDEDED));
+                g_brush->SetColor(Hex(pal.badgeBg));
                 g_rt->FillRoundedRectangle(D2D1::RoundedRect(br, 4, 4), g_brush.Get());
                 std::wstring num = std::to_wstring(i + 1);
-                g_brush->SetColor(Hex(0x666666));
+                g_brush->SetColor(Hex(pal.textMuted));
                 g_rt->DrawTextW(num.c_str(), static_cast<UINT32>(num.size()), g_fmtBadge.Get(), br, g_brush.Get());
                 contentX = 36.0f;
             }
@@ -1104,10 +1153,10 @@ void PaintPopup(HWND hwnd) {
                 ID2D1Bitmap* thumb = GetThumbnailBitmap(rec.id, rec.imageFileName);
                 if (thumb) {
                     g_rt->DrawBitmap(thumb, imgRect, 1.0f, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR);
-                    g_brush->SetColor(Hex(0xDCDCDC));
+                    g_brush->SetColor(Hex(pal.border));
                     g_rt->DrawRectangle(imgRect, g_brush.Get(), 0.8f);
                 } else {
-                    g_brush->SetColor(Hex(0xF0F0F0));
+                    g_brush->SetColor(Hex(pal.badgeBg));
                     g_rt->FillRoundedRectangle(D2D1::RoundedRect(imgRect, 4, 4), g_brush.Get());
                 }
                 contentX += 68.0f;
@@ -1115,7 +1164,7 @@ void PaintPopup(HWND hwnd) {
 
             // 主内容行
             std::wstring preview = (rec.pinned ? L"★ " : L"") + CollapsePreview(rec.text);
-            g_brush->SetColor(Hex(0x1F1F1F));
+            g_brush->SetColor(Hex(pal.textPrimary));
             g_rt->DrawTextW(preview.c_str(), static_cast<UINT32>(preview.size()), g_fmtBody.Get(),
                             D2D1::RectF(contentX, y + 7, w - 16, y + 30), g_brush.Get());
 
@@ -1124,11 +1173,11 @@ void PaintPopup(HWND hwnd) {
             if (!rec.sourceApp.empty()) meta += L"  ·  " + rec.sourceApp;
             if (rec.kind == ClipKind::Text) meta += L"  ·  " + std::to_wstring(rec.text.size()) + L"字";
             if (g_activeTab == FilterTab::Trash) meta += L"  ·  单击恢复";
-            g_brush->SetColor(Hex(0x888888));
+            g_brush->SetColor(Hex(pal.textMuted));
             g_rt->DrawTextW(meta.c_str(), static_cast<UINT32>(meta.size()), g_fmtMeta.Get(),
                             D2D1::RectF(contentX, y + 32, w - 16, y + 50), g_brush.Get());
 
-            g_brush->SetColor(Hex(0xF2F2F2));
+            g_brush->SetColor(Hex(pal.rowLine));
             g_rt->DrawLine(D2D1::Point2F(14, y + kRowH - 0.5f), D2D1::Point2F(w - 14, y + kRowH - 0.5f),
                            g_brush.Get(), 0.8f);
         }
@@ -1138,13 +1187,13 @@ void PaintPopup(HWND hwnd) {
 
     // 4. 底部多选合并粘贴操作条
     if (showMergeBar) {
-        g_brush->SetColor(Hex(0xF5F8FF));
+        g_brush->SetColor(Hex(pal.mergeBarBg));
         g_rt->FillRectangle(D2D1::RectF(0, listBottom, w, h), g_brush.Get());
-        g_brush->SetColor(Hex(0xD8E6FB));
+        g_brush->SetColor(Hex(pal.border));
         g_rt->DrawLine(D2D1::Point2F(0, listBottom + 0.5f), D2D1::Point2F(w, listBottom + 0.5f), g_brush.Get(), 1.0f);
 
         g_rcMergeBtn = D2D1::RectF(12, listBottom + 6, w - 82, h - 6);
-        g_brush->SetColor(Hex(0x2563EB));
+        g_brush->SetColor(Hex(pal.accent));
         g_rt->FillRoundedRectangle(D2D1::RoundedRect(g_rcMergeBtn, 6, 6), g_brush.Get());
         std::wstring mergeTxt = L"按序合并粘贴 (" + std::to_wstring(g_multiSelectedIds.size()) + L" 项 · Enter)";
         g_brush->SetColor(Hex(0xFFFFFF));
@@ -1152,15 +1201,15 @@ void PaintPopup(HWND hwnd) {
                         g_rcMergeBtn, g_brush.Get());
 
         g_rcCancelMergeBtn = D2D1::RectF(w - 74, listBottom + 6, w - 12, h - 6);
-        g_brush->SetColor(Hex(0xE8ECF2));
+        g_brush->SetColor(Hex(pal.badgeBg));
         g_rt->FillRoundedRectangle(D2D1::RoundedRect(g_rcCancelMergeBtn, 6, 6), g_brush.Get());
-        g_brush->SetColor(Hex(0x444444));
+        g_brush->SetColor(Hex(pal.textPrimary));
         const wchar_t* cancelTxt = L"取消";
         g_rt->DrawTextW(cancelTxt, 2, g_fmtTab.Get(), g_rcCancelMergeBtn, g_brush.Get());
     }
 
     // 外边框
-    g_brush->SetColor(Hex(0xD6D6D6));
+    g_brush->SetColor(Hex(pal.border));
     g_rt->DrawRectangle(D2D1::RectF(0.5f, 0.5f, w - 0.5f, h - 0.5f), g_brush.Get(), 1.0f);
 
     if (g_rt->EndDraw() == D2DERR_RECREATE_TARGET) {
@@ -1505,6 +1554,21 @@ LRESULT CALLBACK PopupWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam)
         InvalidateRect(hwnd, nullptr, FALSE);
         return 0;
     }
+    case SONIC_PLUGIN_MSG_APPEARANCE_CHANGED:
+        g_isDark = (wParam != 0);
+        g_alpha = static_cast<uint8_t>(lParam < 60 ? 60 : (lParam > 255 ? 255 : lParam));
+        ApplyClipAppearance(hwnd);
+        return 0;
+    case WM_CTLCOLOREDIT: {
+        HDC hdc = reinterpret_cast<HDC>(wParam);
+        ClipPalette pal = GetClipPalette();
+        COLORREF bgCol = RGB((pal.editBg >> 16) & 0xFF, (pal.editBg >> 8) & 0xFF, pal.editBg & 0xFF);
+        COLORREF fgCol = RGB((pal.textPrimary >> 16) & 0xFF, (pal.textPrimary >> 8) & 0xFF, pal.textPrimary & 0xFF);
+        SetBkColor(hdc, bgCol);
+        SetTextColor(hdc, fgCol);
+        if (!g_searchBgBrush) g_searchBgBrush = CreateSolidBrush(bgCol);
+        return reinterpret_cast<LRESULT>(g_searchBgBrush);
+    }
     case WM_CLOSE:
         HidePopup();
         return 0;
@@ -1556,12 +1620,16 @@ void ShowOrTogglePopup(HWND hostHwnd, const RECT* anchorScreen) {
         wc.lpszClassName = kPopupClass;
         RegisterClassExW(&wc);
 
+        SyncClipAppearanceFromHost();
         g_popupHwnd = CreateWindowExW(
-            WS_EX_TOPMOST | WS_EX_TOOLWINDOW,
+            WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_LAYERED,
             kPopupClass, L"剪切板",
             WS_POPUP | WS_CLIPCHILDREN,
             0, 0, wPx, hPx,
             nullptr, nullptr, g_hInst, nullptr);
+        if (g_popupHwnd) {
+            SetLayeredWindowAttributes(g_popupHwnd, 0, g_alpha, LWA_ALPHA);
+        }
 
         MARGINS m = { 1, 1, 1, 1 };
         DwmExtendFrameIntoClientArea(g_popupHwnd, &m);
@@ -1663,6 +1731,10 @@ void WINAPI PluginOnUnload() {
     if (g_searchFont) {
         DeleteObject(g_searchFont);
         g_searchFont = nullptr;
+    }
+    if (g_searchBgBrush) {
+        DeleteObject(g_searchBgBrush);
+        g_searchBgBrush = nullptr;
     }
     g_thumbCache.clear();
     g_brush.Reset();

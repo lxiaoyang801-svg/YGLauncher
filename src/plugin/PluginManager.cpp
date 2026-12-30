@@ -441,7 +441,25 @@ bool PluginManager::LaunchOutOfProcessHost(size_t index, const std::wstring& sha
 
     entry.loaded = true;
     entry.faulted = false;
+    // 启动后立即同步当前主程序深浅主题与透明度
+    {
+        char appCmd[48] = {};
+        std::snprintf(appCmd, sizeof(appCmd), "APPEARANCE %d %u\n", m_isDark ? 1 : 0, static_cast<unsigned>(m_alpha));
+        SendPipeCommand(state, appCmd);
+    }
     return true;
+}
+
+void PluginManager::SetAppearance(bool isDark, uint8_t alpha) {
+    m_isDark = isDark;
+    m_alpha = alpha;
+    char appCmd[48] = {};
+    std::snprintf(appCmd, sizeof(appCmd), "APPEARANCE %d %u\n", m_isDark ? 1 : 0, static_cast<unsigned>(m_alpha));
+    for (auto& st : m_dllStates) {
+        if (st.outOfProcess && st.hPipe != INVALID_HANDLE_VALUE) {
+            SendPipeCommand(st, appCmd);
+        }
+    }
 }
 
 bool PluginManager::LoadInProcessFallback(size_t index, const std::wstring& shadowPath) {
