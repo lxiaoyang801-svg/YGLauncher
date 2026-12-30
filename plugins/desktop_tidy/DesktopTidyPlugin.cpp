@@ -188,7 +188,8 @@ bool RunElevatedSelfHelper(const std::wstring& args) {
     wchar_t sysDir[MAX_PATH] = {};
     if (GetSystemDirectoryW(sysDir, MAX_PATH) == 0) return false;
     std::wstring rundll = JoinPath(sysDir, L"rundll32.exe");
-    std::wstring params = L"\"" + dllPath + L"\",RunTidyPublicHelperW " + args;
+    // 注意：rundll32 必须传不带 W 的基础名，系统才会自动匹配导出函数 RunTidyPublicHelperW 并传宽字符参数
+    std::wstring params = L"\"" + dllPath + L"\",RunTidyPublicHelper " + args;
 
     SHELLEXECUTEINFOW sei = {};
     sei.cbSize = sizeof(sei);
