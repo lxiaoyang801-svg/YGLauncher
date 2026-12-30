@@ -495,40 +495,6 @@ bool ContentSearchEngine::IsSupportedExtension(const std::wstring& ext) {
     return false;
 }
 
-std::wstring ContentSearchEngine::StripXmlTagsToText(const std::string& xmlUtf8) {
-    return BytesToWideSmart(xmlUtf8.data(), xmlUtf8.size(), CP_UTF8);
-}
-
-bool ContentSearchEngine::ExtractOfficeOpenXmlText(const std::wstring&, const std::wstring&, std::wstring&) {
-    return false;
-}
-
-bool ContentSearchEngine::ReadPlainTextFile(const std::wstring& filePath, std::wstring& outText) {
-    HANDLE hFile = CreateFileW(filePath.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE,
-                               nullptr, OPEN_EXISTING, FILE_FLAG_SEQUENTIAL_SCAN, nullptr);
-    if (hFile == INVALID_HANDLE_VALUE) return false;
-    LARGE_INTEGER sz = {};
-    if (!GetFileSizeEx(hFile, &sz) || sz.QuadPart <= 0 || static_cast<size_t>(sz.QuadPart) > kMaxPlainTextBytes) {
-        CloseHandle(hFile);
-        return false;
-    }
-    std::vector<char> raw(static_cast<size_t>(sz.QuadPart));
-    DWORD readBytes = 0;
-    BOOL ok = ReadFile(hFile, raw.data(), static_cast<DWORD>(raw.size()), &readBytes, nullptr);
-    CloseHandle(hFile);
-    if (!ok || readBytes == 0) return false;
-    if (readBytes >= 2 && static_cast<uint8_t>(raw[0]) == 0xFF && static_cast<uint8_t>(raw[1]) == 0xFE) {
-        size_t chars = (readBytes - 2) / 2;
-        outText.resize(chars);
-        std::memcpy(&outText[0], raw.data() + 2, chars * 2);
-        return true;
-    }
-    size_t startOff = (readBytes >= 3 && static_cast<uint8_t>(raw[0]) == 0xEF &&
-                       static_cast<uint8_t>(raw[1]) == 0xBB && static_cast<uint8_t>(raw[2]) == 0xBF) ? 3 : 0;
-    outText = BytesToWideSmart(raw.data() + startOff, readBytes - startOff, CP_UTF8);
-    return !outText.empty();
-}
-
 bool ContentSearchEngine::ExtractViaIFilter(const std::wstring& filePath, std::wstring& outText) {
     static HMODULE hQuery = LoadLibraryW(L"query.dll");
     using LoadIFilterFn = HRESULT(WINAPI*)(PCWSTR, IUnknown*, void**);
@@ -565,14 +531,6 @@ bool ContentSearchEngine::ExtractViaIFilter(const std::wstring& filePath, std::w
     }
     pFilter->Release();
     return !outText.empty();
-}
-
-bool ContentSearchEngine::ExtractDocumentText(const std::wstring& filePath, const std::wstring& extLower, std::wstring& outText) {
-    if (extLower == L"pdf" || extLower == L"doc" || extLower == L"xls" || extLower == L"ppt" ||
-        extLower == L"wps" || extLower == L"rtf") {
-        return ExtractViaIFilter(filePath, outText);
-    }
-    return ReadPlainTextFile(filePath, outText);
 }
 
 void ContentSearchEngine::StartSearch(const std::wstring& rootDir,

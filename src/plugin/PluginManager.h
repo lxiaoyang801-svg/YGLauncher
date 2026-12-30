@@ -78,10 +78,6 @@ private:
         int missedPongs = 0;
         ULONGLONG activeProbeUntilTick = 0;
 
-        // 进程内回退句柄
-        HMODULE module = nullptr;
-        const SonicPluginAPI* api = nullptr;
-
         std::wstring shadowPath;
         FILETIME lastWriteTime = {};
     };
@@ -95,7 +91,6 @@ private:
     void CleanupRuntimeDir();
     bool LoadDllForEntry(size_t index);
     bool LaunchOutOfProcessHost(size_t index, const std::wstring& shadowPath);
-    bool LoadInProcessFallback(size_t index, const std::wstring& shadowPath);
     void UnloadDllInternal(LoadedDll& dll, bool forceKill = false);
     bool SendPipeCommand(LoadedDll& dll, const std::string& cmd);
     void DisableFaultedPlugin(size_t index);
@@ -111,14 +106,7 @@ private:
     static bool SameFileTime(const FILETIME& a, const FILETIME& b);
     static std::wstring NormalizePathKey(const std::wstring& path);
 
-    static uint32_t WINAPI HostGetDataDir(wchar_t* buffer, uint32_t bufferChars);
-    static void WINAPI HostSetPopupActive(BOOL active);
-    static void WINAPI HostRequestRefresh();
-
-    static PluginManager* s_instance;
-
     HWND m_mainHwnd = nullptr;
-    SonicHostAPI m_hostApi = {};
     std::function<void(bool)> m_onPopupActive;
     std::function<void()> m_onRefreshRequested;
     std::function<void(const std::wstring&)> m_onPluginAutoDisabled;

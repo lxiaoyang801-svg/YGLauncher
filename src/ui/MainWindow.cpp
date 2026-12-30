@@ -467,8 +467,11 @@ LRESULT MainWindow::WndProc(UINT msg, WPARAM wParam, LPARAM lParam) {
             COLORREF txtCol = RGB((pal.textPrimary >> 16) & 0xFF, (pal.textPrimary >> 8) & 0xFF, pal.textPrimary & 0xFF);
             SetBkColor(hdc, bgCol);
             SetTextColor(hdc, txtCol);
-            if (m_searchBgBrush) DeleteObject(m_searchBgBrush);
-            m_searchBgBrush = CreateSolidBrush(bgCol);
+            if (!m_searchBgBrush || m_searchBgColor != bgCol) {
+                if (m_searchBgBrush) DeleteObject(m_searchBgBrush);
+                m_searchBgBrush = CreateSolidBrush(bgCol);
+                m_searchBgColor = bgCol;
+            }
             return reinterpret_cast<LRESULT>(m_searchBgBrush);
         }
         break;

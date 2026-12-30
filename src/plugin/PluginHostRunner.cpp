@@ -5,6 +5,7 @@
 #include <atomic>
 #include <cstdio>
 #include <cstring>
+#include <mutex>
 #include <string>
 #include <thread>
 
@@ -25,6 +26,7 @@ HWND g_hostMainHwnd = nullptr;
 HWND g_hostCtrlHwnd = nullptr;
 HANDLE g_hostPipe = INVALID_HANDLE_VALUE;
 const SonicPluginAPI* g_hostApiPtr = nullptr;
+std::mutex g_hostAnchorMutex;
 RECT g_hostPendingAnchor = {};
 std::atomic<bool> g_hostExiting{ false };
 std::atomic<bool> g_hostIsDark{ false };
@@ -126,12 +128,18 @@ void SafeHostOnUnload(const SonicPluginAPI* api) {
 
 LRESULT CALLBACK HostCtrlWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
     switch (msg) {
-    case kMsgHostClick:
-        if (g_hostApiPtr && !SafeHostOnClick(g_hostApiPtr, g_hostPendingAnchor)) {
+    case kMsgHostClick: {
+        RECT rc = {};
+        {
+            std::lock_guard<std::mutex> lk(g_hostAnchorMutex);
+            rc = g_hostPendingAnchor;
+        }
+        if (g_hostApiPtr && !SafeHostOnClick(g_hostApiPtr, rc)) {
             g_hostExiting = true;
             PostQuitMessage(1);
         }
         return 0;
+    }
     case kMsgHostToggle:
         if (g_hostApiPtr && !SafeHostOnToggle(g_hostApiPtr)) {
             g_hostExiting = true;
@@ -296,7 +304,10 @@ int RunPluginHostMode(HINSTANCE hInstance, int argc, LPWSTR* argv) {
                 if (line.rfind("CLICK ", 0) == 0) {
                     long l = 0, t = 0, r = 0, b = 0;
                     if (std::sscanf(line.c_str() + 6, "%ld %ld %ld %ld", &l, &t, &r, &b) == 4) {
-                        g_hostPendingAnchor = { l, t, r, b };
+                        {
+                            std::lock_guard<std::mutex> lk(g_hostAnchorMutex);
+                            g_hostPendingAnchor = { l, t, r, b };
+                        }
                         PostMessageW(g_hostCtrlHwnd, kMsgHostClick, 0, 0);
                     }
                 } else if (line == "TOGGLE") {

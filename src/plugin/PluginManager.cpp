@@ -10,48 +10,6 @@ namespace sonic {
 
 namespace {
 
-// 进程内回退时的 SEH 异常护盾（纯 C 函数避免与 C++ 析构冲突）
-const SonicPluginAPI* SehGetApi(SonicPluginGetAPIFn fn) {
-    __try {
-        return fn ? fn() : nullptr;
-    } __except (EXCEPTION_EXECUTE_HANDLER) {
-        return nullptr;
-    }
-}
-
-BOOL SehOnLoad(const SonicPluginAPI* api, const SonicHostAPI* host) {
-    __try {
-        return (api && api->OnLoad) ? api->OnLoad(host) : TRUE;
-    } __except (EXCEPTION_EXECUTE_HANDLER) {
-        return FALSE;
-    }
-}
-
-void SehOnUnload(const SonicPluginAPI* api) {
-    __try {
-        if (api && api->OnUnload) api->OnUnload();
-    } __except (EXCEPTION_EXECUTE_HANDLER) {}
-}
-
-bool SehOnClick(const SonicPluginAPI* api, HWND hwnd, RECT rc) {
-    __try {
-        if (api && api->OnClick) api->OnClick(hwnd, rc);
-        return true;
-    } __except (EXCEPTION_EXECUTE_HANDLER) {
-        return false;
-    }
-}
-
-bool SehOnToggle(const SonicPluginAPI* api, HWND hwnd) {
-    __try {
-        if (api && api->OnToggle) api->OnToggle(hwnd);
-        else if (api && api->OnClick) { RECT rc = {}; api->OnClick(hwnd, rc); }
-        return true;
-    } __except (EXCEPTION_EXECUTE_HANDLER) {
-        return false;
-    }
-}
-
 // 为插件子进程创建带硬内存限制与自动销毁的 Job Object
 HANDLE CreateSandboxJobObject(size_t memoryLimitBytes) {
     HANDLE hJob = CreateJobObjectW(nullptr, nullptr);
@@ -67,8 +25,6 @@ HANDLE CreateSandboxJobObject(size_t memoryLimitBytes) {
 
 } // namespace
 
-PluginManager* PluginManager::s_instance = nullptr;
-
 PluginManager::PluginManager() = default;
 PluginManager::~PluginManager() { Shutdown(); }
 
@@ -80,40 +36,14 @@ std::wstring PluginManager::NormalizePathKey(const std::wstring& path) {
     return key;
 }
 
-uint32_t WINAPI PluginManager::HostGetDataDir(wchar_t* buffer, uint32_t bufferChars) {
-    std::wstring dir = ShellHelper::GetDataDir();
-    if (!buffer || bufferChars == 0) return static_cast<uint32_t>(dir.size() + 1);
-    wcsncpy_s(buffer, bufferChars, dir.c_str(), _TRUNCATE);
-    return static_cast<uint32_t>(wcslen(buffer));
-}
-
-void WINAPI PluginManager::HostSetPopupActive(BOOL active) {
-    if (s_instance && s_instance->m_onPopupActive) {
-        s_instance->m_onPopupActive(active != FALSE);
-    }
-}
-
-void WINAPI PluginManager::HostRequestRefresh() {
-    if (s_instance && s_instance->m_onRefreshRequested) {
-        s_instance->m_onRefreshRequested();
-    }
-}
-
 void PluginManager::Initialize(HWND mainHwnd,
                                std::function<void(bool)> onPopupActiveChanged,
                                std::function<void()> onRefreshRequested,
                                std::function<void(const std::wstring& filePath)> onPluginAutoDisabled) {
-    s_instance = this;
     m_mainHwnd = mainHwnd;
     m_onPopupActive = std::move(onPopupActiveChanged);
     m_onRefreshRequested = std::move(onRefreshRequested);
     m_onPluginAutoDisabled = std::move(onPluginAutoDisabled);
-
-    m_hostApi.apiVersion = SONIC_PLUGIN_API_VERSION;
-    m_hostApi.mainHwnd = mainHwnd;
-    m_hostApi.GetDataDir = &PluginManager::HostGetDataDir;
-    m_hostApi.SetPopupActive = &PluginManager::HostSetPopupActive;
-    m_hostApi.RequestPluginBarRefresh = &PluginManager::HostRequestRefresh;
 
     CleanupRuntimeDir();
     StartDirectoryWatcher();
@@ -126,7 +56,6 @@ void PluginManager::Shutdown() {
     }
     m_dllStates.clear();
     m_entries.clear();
-    if (s_instance == this) s_instance = nullptr;
 }
 
 void PluginManager::CleanupRuntimeDir() {
@@ -267,15 +196,6 @@ void PluginManager::UnloadDllInternal(LoadedDll& dll, bool forceKill) {
         dll.pingPending = false;
         dll.missedPongs = 0;
         dll.activeProbeUntilTick = 0;
-    } else {
-        if (dll.api) {
-            SehOnUnload(dll.api);
-            dll.api = nullptr;
-        }
-        if (dll.module) {
-            FreeLibrary(dll.module);
-            dll.module = nullptr;
-        }
     }
 
     if (!dll.shadowPath.empty()) {
@@ -460,36 +380,6 @@ void PluginManager::SetAppearance(bool isDark, uint8_t alpha) {
             SendPipeCommand(st, appCmd);
         }
     }
-}
-
-bool PluginManager::LoadInProcessFallback(size_t index, const std::wstring& shadowPath) {
-    auto& entry = m_entries[index];
-    auto& state = m_dllStates[index];
-
-    HMODULE hMod = LoadLibraryW(shadowPath.c_str());
-    if (!hMod) return false;
-
-    auto getApiFn = reinterpret_cast<SonicPluginGetAPIFn>(GetProcAddress(hMod, SONIC_PLUGIN_EXPORT_NAME));
-    const SonicPluginAPI* api = SehGetApi(getApiFn);
-    if (!api || api->apiVersion != SONIC_PLUGIN_API_VERSION || !SehOnLoad(api, &m_hostApi)) {
-        FreeLibrary(hMod);
-        RecordCrash(entry.filePath);
-        entry.faulted = IsCircuitOpen(entry.filePath);
-        return false;
-    }
-
-    state.outOfProcess = false;
-    state.module = hMod;
-    state.api = api;
-    state.shadowPath = shadowPath;
-    state.lastWriteTime = GetFileLastWriteTime(entry.filePath);
-
-    if (api->id && api->id[0] != L'\0') entry.id = api->id;
-    if (api->name && api->name[0] != L'\0') entry.name = api->name;
-    if (api->description) entry.description = api->description;
-    entry.loaded = true;
-    entry.faulted = false;
-    return true;
 }
 
 bool PluginManager::LoadDllForEntry(size_t index) {
@@ -955,11 +845,6 @@ void PluginManager::TriggerPlugin(size_t index, HWND hostHwnd, RECT anchorRectSc
                 // 触发交互后开启按需探活窗口，检测是否陷入死循环卡死
                 st.activeProbeUntilTick = GetTickCount64() + 15000;
             }
-        } else {
-            if (!SehOnClick(st.api, hostHwnd, anchorRectScreen)) {
-                DisableFaultedPlugin(index);
-                if (m_onRefreshRequested) m_onRefreshRequested();
-            }
         }
     } else if (entry.type == PluginType::Python) {
         LaunchPythonScript(entry.filePath);
@@ -990,14 +875,8 @@ bool PluginManager::TriggerPluginById(const std::wstring& pluginId, HWND hostHwn
                     }
                     st.activeProbeUntilTick = GetTickCount64() + 15000;
                     return true;
-                } else {
-                    if (!SehOnToggle(st.api, hostHwnd)) {
-                        DisableFaultedPlugin(i);
-                        if (m_onRefreshRequested) m_onRefreshRequested();
-                        return false;
-                    }
-                    return true;
                 }
+                return false;
             } else {
                 RECT rc = {};
                 TriggerPlugin(i, hostHwnd, rc);

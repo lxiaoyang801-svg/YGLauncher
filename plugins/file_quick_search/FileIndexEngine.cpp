@@ -56,6 +56,20 @@ bool EqualsICase(const wchar_t* a, size_t aLen, const wchar_t* bLow, size_t bLen
     return true;
 }
 
+inline bool MatchesFilter(FilterMode filter, bool isDir, FileCategory cat) {
+    switch (filter) {
+    case FilterMode::All:        return true;
+    case FilterMode::FileOnly:   return !isDir;
+    case FilterMode::FolderOnly: return isDir;
+    case FilterMode::Document:   return !isDir && cat == FileCategory::Document;
+    case FilterMode::Image:      return !isDir && cat == FileCategory::Image;
+    case FilterMode::Video:      return !isDir && cat == FileCategory::Video;
+    case FilterMode::Archive:    return !isDir && cat == FileCategory::Archive;
+    case FilterMode::Program:    return !isDir && cat == FileCategory::Program;
+    default:                     return true;
+    }
+}
+
 } // namespace
 
 FileIndexEngine::FileIndexEngine() {
@@ -190,13 +204,15 @@ void FileIndexEngine::LoadRunCounts() {
 }
 
 bool FileIndexEngine::IsSystemNoiseDir(const std::wstring& dirPath) {
-    if (dirPath.size() < 3) return false;
-    std::wstring low = ToLowerFast(dirPath);
-    if (low.rfind(L"c:\\windows", 0) == 0) return true;
-    if (low.rfind(L"c:\\programdata", 0) == 0) return true;
-    if (low.rfind(L"c:\\program files", 0) == 0) return true;
-    if (low.find(L"\\appdata\\") != std::wstring::npos) return true;
-    if (low.find(L"\\$recycle.bin") != std::wstring::npos) return true;
+    const size_t n = dirPath.size();
+    if (n < 3) return false;
+    const wchar_t* p = dirPath.c_str();
+    // 零堆分配前缀与子串检查（避免 10 万目录产生 10 万次临时 std::wstring 分配）
+    if (n >= 10 && _wcsnicmp(p, L"C:\\Windows", 10) == 0) return true;
+    if (n >= 14 && _wcsnicmp(p, L"C:\\ProgramData", 14) == 0) return true;
+    if (n >= 16 && _wcsnicmp(p, L"C:\\Program Files", 16) == 0) return true;
+    if (ContainsLowerICase(p, n, L"\\appdata\\", 9)) return true;
+    if (ContainsLowerICase(p, n, L"\\$recycle.bin", 13)) return true;
     return false;
 }
 
@@ -1019,6 +1035,14 @@ bool FileIndexEngine::LoadSnapshot(IndexData& outData) const {
     }
 
     CloseHandle(hFile);
+    // 内存安全完整性校验：确保每条 Entry 的目录下标与字符串偏移均在合法范围内，杜绝损坏快照越界读
+    for (const auto& e : outData.entries) {
+        if (e.dirIdx >= dirCnt ||
+            static_cast<size_t>(e.nameOffset) + static_cast<size_t>(e.nameLen) > static_cast<size_t>(poolLen)) {
+            outData = {};
+            return false;
+        }
+    }
     return true;
 }
 
@@ -1126,13 +1150,7 @@ void FileIndexEngine::Search(const std::wstring& rawQuery,
             std::wstring dir = (sl == 2 && origFull[1] == L':') ? origFull.substr(0, 3) : origFull.substr(0, sl);
             std::wstring name = origFull.substr(sl + 1);
             FileCategory cat = isDir ? FileCategory::Other : ClassifyExtension(name.c_str(), name.size());
-            if (filter == FilterMode::FileOnly && isDir) continue;
-            if (filter == FilterMode::FolderOnly && !isDir) continue;
-            if (filter == FilterMode::Document && (isDir || cat != FileCategory::Document)) continue;
-            if (filter == FilterMode::Image && (isDir || cat != FileCategory::Image)) continue;
-            if (filter == FilterMode::Video && (isDir || cat != FileCategory::Video)) continue;
-            if (filter == FilterMode::Archive && (isDir || cat != FileCategory::Archive)) continue;
-            if (filter == FilterMode::Program && (isDir || cat != FileCategory::Program)) continue;
+            if (!MatchesFilter(filter, isDir, cat)) continue;
 
             SearchHit hit;
             hit.name = std::move(name);
@@ -1165,13 +1183,7 @@ void FileIndexEngine::Search(const std::wstring& rawQuery,
                 if (e.IsDeleted() || e.dirIdx >= dirPrio.size() || dirPrio[e.dirIdx] != pass) continue;
                 bool isDir = e.IsDir();
                 FileCategory cat = e.Category();
-                if (filter == FilterMode::FileOnly && isDir) continue;
-                if (filter == FilterMode::FolderOnly && !isDir) continue;
-                if (filter == FilterMode::Document && (isDir || cat != FileCategory::Document)) continue;
-                if (filter == FilterMode::Image && (isDir || cat != FileCategory::Image)) continue;
-                if (filter == FilterMode::Video && (isDir || cat != FileCategory::Video)) continue;
-                if (filter == FilterMode::Archive && (isDir || cat != FileCategory::Archive)) continue;
-                if (filter == FilterMode::Program && (isDir || cat != FileCategory::Program)) continue;
+                if (!MatchesFilter(filter, isDir, cat)) continue;
 
                 const wchar_t* nameRaw = m_data.namePool.data() + e.nameOffset;
                 SearchHit hit;
@@ -1204,13 +1216,7 @@ void FileIndexEngine::Search(const std::wstring& rawQuery,
         FileCategory cat = e.Category();
 
         // 分类筛选
-        if (filter == FilterMode::FileOnly && isDir) continue;
-        if (filter == FilterMode::FolderOnly && !isDir) continue;
-        if (filter == FilterMode::Document && (isDir || cat != FileCategory::Document)) continue;
-        if (filter == FilterMode::Image && (isDir || cat != FileCategory::Image)) continue;
-        if (filter == FilterMode::Video && (isDir || cat != FileCategory::Video)) continue;
-        if (filter == FilterMode::Archive && (isDir || cat != FileCategory::Archive)) continue;
-        if (filter == FilterMode::Program && (isDir || cat != FileCategory::Program)) continue;
+        if (!MatchesFilter(filter, isDir, cat)) continue;
 
         if (!dirMatchMask.empty() && (e.dirIdx >= dirMatchMask.size() || !dirMatchMask[e.dirIdx])) {
             continue;

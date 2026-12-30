@@ -45,11 +45,7 @@ public:
     void GetSnapshot(std::vector<ContentHit>& outHits, ContentSearchStats& outStats) const;
 
 private:
-    static bool ExtractDocumentText(const std::wstring& filePath, const std::wstring& extLower, std::wstring& outText);
-    static bool ReadPlainTextFile(const std::wstring& filePath, std::wstring& outText);
-    static bool ExtractOfficeOpenXmlText(const std::wstring& filePath, const std::wstring& extLower, std::wstring& outText);
     static bool ExtractViaIFilter(const std::wstring& filePath, std::wstring& outText);
-    static std::wstring StripXmlTagsToText(const std::string& xmlUtf8);
     static bool IsSupportedExtension(const std::wstring& extLower);
 
     mutable std::mutex m_mutex;

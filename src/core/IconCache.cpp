@@ -91,13 +91,8 @@ HICON IconCache::ExtractHighResHIcon(const std::wstring& path) {
     return nullptr;
 }
 
-bool IconCache::SaveHBitmapAsPng(HBITMAP hBmp, const std::wstring& pngPath) {
-    if (!hBmp || !m_wicFactory) return false;
-
-    ComPtr<IWICBitmap> wicBitmap;
-    if (FAILED(m_wicFactory->CreateBitmapFromHBITMAP(hBmp, nullptr, WICBitmapUseAlpha, &wicBitmap))) {
-        return false;
-    }
+bool IconCache::SaveWicBitmapAsPng(IWICBitmap* wicBitmap, const std::wstring& pngPath) {
+    if (!wicBitmap || !m_wicFactory) return false;
 
     ComPtr<IWICStream> stream;
     if (FAILED(m_wicFactory->CreateStream(&stream))) return false;
@@ -117,42 +112,24 @@ bool IconCache::SaveHBitmapAsPng(HBITMAP hBmp, const std::wstring& pngPath) {
     WICPixelFormatGUID format = GUID_WICPixelFormat32bppBGRA;
     frame->SetPixelFormat(&format);
 
-    if (FAILED(frame->WriteSource(wicBitmap.Get(), nullptr))) return false;
+    if (FAILED(frame->WriteSource(wicBitmap, nullptr))) return false;
     if (FAILED(frame->Commit())) return false;
     if (FAILED(encoder->Commit())) return false;
     return true;
 }
 
+bool IconCache::SaveHBitmapAsPng(HBITMAP hBmp, const std::wstring& pngPath) {
+    if (!hBmp || !m_wicFactory) return false;
+    ComPtr<IWICBitmap> wicBitmap;
+    if (FAILED(m_wicFactory->CreateBitmapFromHBITMAP(hBmp, nullptr, WICBitmapUseAlpha, &wicBitmap))) return false;
+    return SaveWicBitmapAsPng(wicBitmap.Get(), pngPath);
+}
+
 bool IconCache::SaveHIconAsPng(HICON hIcon, const std::wstring& pngPath) {
     if (!hIcon || !m_wicFactory) return false;
-
     ComPtr<IWICBitmap> wicBitmap;
-    if (FAILED(m_wicFactory->CreateBitmapFromHICON(hIcon, &wicBitmap))) {
-        return false;
-    }
-
-    ComPtr<IWICStream> stream;
-    if (FAILED(m_wicFactory->CreateStream(&stream))) return false;
-    if (FAILED(stream->InitializeFromFilename(pngPath.c_str(), GENERIC_WRITE))) return false;
-
-    ComPtr<IWICBitmapEncoder> encoder;
-    if (FAILED(m_wicFactory->CreateEncoder(GUID_ContainerFormatPng, nullptr, &encoder))) return false;
-    if (FAILED(encoder->Initialize(stream.Get(), WICBitmapEncoderNoCache))) return false;
-
-    ComPtr<IWICBitmapFrameEncode> frame;
-    if (FAILED(encoder->CreateNewFrame(&frame, nullptr))) return false;
-    if (FAILED(frame->Initialize(nullptr))) return false;
-
-    UINT w = 0, h = 0;
-    wicBitmap->GetSize(&w, &h);
-    frame->SetSize(w, h);
-    WICPixelFormatGUID format = GUID_WICPixelFormat32bppBGRA;
-    frame->SetPixelFormat(&format);
-
-    if (FAILED(frame->WriteSource(wicBitmap.Get(), nullptr))) return false;
-    if (FAILED(frame->Commit())) return false;
-    if (FAILED(encoder->Commit())) return false;
-    return true;
+    if (FAILED(m_wicFactory->CreateBitmapFromHICON(hIcon, &wicBitmap))) return false;
+    return SaveWicBitmapAsPng(wicBitmap.Get(), pngPath);
 }
 
 bool IconCache::ExtractAndSaveIcon(uint64_t itemId, const std::wstring& sourcePath, bool overwrite) {

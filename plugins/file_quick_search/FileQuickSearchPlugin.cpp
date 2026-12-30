@@ -32,7 +32,6 @@ constexpr int kSearchEditId = 3101;
 constexpr UINT_PTR kTimerSearchDebounce = 1;
 constexpr UINT_PTR kTimerIdleTrim = 202;
 constexpr UINT kMsgIndexUpdated = WM_APP + 51;
-constexpr UINT kMsgDeferredSearch = WM_APP + 52;
 constexpr UINT kMsgContentUpdated = WM_APP + 53;
 
 constexpr float kDefaultW = 800.0f;
@@ -161,6 +160,15 @@ D2D1_COLOR_F Hex(uint32_t rgb, float a = 1.0f) {
 
 float PxToDip(float px) { return px * (96.0f / static_cast<float>(g_dpi)); }
 float DipToPx(float dip) { return dip * (static_cast<float>(g_dpi) / 96.0f); }
+UINT QueryHwndDpi(HWND hwnd, UINT fallback = 96) {
+    if (!hwnd || !IsWindow(hwnd)) return fallback;
+    if (HMODULE hUser32 = GetModuleHandleW(L"user32.dll")) {
+        using GetDpiForWindowFn = UINT(WINAPI*)(HWND);
+        auto fn = reinterpret_cast<GetDpiForWindowFn>(GetProcAddress(hUser32, "GetDpiForWindow"));
+        if (fn) return std::max<UINT>(96, fn(hwnd));
+    }
+    return fallback;
+}
 bool PtInRectF(float x, float y, const D2D1_RECT_F& r) {
     return x >= r.left && x <= r.right && y >= r.top && y <= r.bottom;
 }
@@ -1131,9 +1139,6 @@ LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) 
             return 0;
         }
         break;
-    case kMsgDeferredSearch:
-        if (g_mode == SearchMode::FileName) RunSearchNow();
-        return 0;
     case kMsgIndexUpdated:
         if (g_mode == SearchMode::FileName) RunSearchNow();
         return 0;
@@ -1479,12 +1484,7 @@ void ShowOrToggleWindow(HWND hostHwnd) {
     MONITORINFO mi = { sizeof(mi) };
     GetMonitorInfoW(hMon, &mi);
 
-    g_dpi = 96;
-    if (HMODULE hUser32 = GetModuleHandleW(L"user32.dll")) {
-        using GetDpiForWindowFn = UINT(WINAPI*)(HWND);
-        auto fn = reinterpret_cast<GetDpiForWindowFn>(GetProcAddress(hUser32, "GetDpiForWindow"));
-        if (fn && hostHwnd && IsWindow(hostHwnd)) g_dpi = std::max<UINT>(96, fn(hostHwnd));
-    }
+    g_dpi = QueryHwndDpi(hostHwnd, 96);
 
     int wPx = static_cast<int>(std::round(DipToPx(kDefaultW)));
     int hPx = static_cast<int>(std::round(DipToPx(kDefaultH)));
@@ -1511,18 +1511,12 @@ void ShowOrToggleWindow(HWND hostHwnd) {
     // 建窗前先设 alpha=0，隐身完成 D2D 首帧绘制后再瞬间显现，100% 杜绝黑框闪烁
     SetLayeredWindowAttributes(g_hwnd, 0, 0, LWA_ALPHA);
 
-    if (HMODULE hUser32 = GetModuleHandleW(L"user32.dll")) {
-        using GetDpiForWindowFn = UINT(WINAPI*)(HWND);
-        auto fn = reinterpret_cast<GetDpiForWindowFn>(GetProcAddress(hUser32, "GetDpiForWindow"));
-        if (fn) {
-            UINT realDpi = std::max<UINT>(96, fn(g_hwnd));
-            if (realDpi != g_dpi) {
-                g_dpi = realDpi;
-                wPx = static_cast<int>(std::round(DipToPx(kDefaultW)));
-                hPx = static_cast<int>(std::round(DipToPx(kDefaultH)));
-                SetWindowPos(g_hwnd, nullptr, x, y, wPx, hPx, SWP_NOZORDER | SWP_NOACTIVATE);
-            }
-        }
+    UINT realDpi = QueryHwndDpi(g_hwnd, g_dpi);
+    if (realDpi != g_dpi) {
+        g_dpi = realDpi;
+        wPx = static_cast<int>(std::round(DipToPx(kDefaultW)));
+        hPx = static_cast<int>(std::round(DipToPx(kDefaultH)));
+        SetWindowPos(g_hwnd, nullptr, x, y, wPx, hPx, SWP_NOZORDER | SWP_NOACTIVATE);
     }
 
     MARGINS m = { 1, 1, 1, 1 };

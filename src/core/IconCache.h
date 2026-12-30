@@ -49,6 +49,7 @@ public:
 private:
     HICON ExtractHighResHIcon(const std::wstring& path);
     HBITMAP ExtractShellHighResBitmap(const std::wstring& path, int targetPx);
+    bool SaveWicBitmapAsPng(IWICBitmap* wicBitmap, const std::wstring& pngPath);
     bool SaveHIconAsPng(HICON hIcon, const std::wstring& pngPath);
     bool SaveHBitmapAsPng(HBITMAP hBmp, const std::wstring& pngPath);
     Microsoft::WRL::ComPtr<ID2D1Bitmap> LoadBitmapFromPng(ID2D1RenderTarget* rt, const std::wstring& pngPath);

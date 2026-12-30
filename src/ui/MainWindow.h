@@ -142,6 +142,7 @@ private:
     WNDPROC m_origSearchProc = nullptr;
     HFONT m_searchFont = nullptr;
     HBRUSH m_searchBgBrush = nullptr;
+    COLORREF m_searchBgColor = CLR_INVALID;
     UINT m_dpi = 96;
 
     // 图标悬停详情卡片浮窗（对齐图 3）
