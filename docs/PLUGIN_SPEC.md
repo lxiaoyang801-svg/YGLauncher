@@ -38,11 +38,29 @@ extern "C" __declspec(dllexport) const SonicPluginAPI* WINAPI SonicPlugin_GetAPI
 - `OnClick(HWND hostHwnd, RECT anchorRect)`：用户点击底部插件栏按钮时触发（`anchorRect` 为按钮屏幕坐标）。
 - `OnToggle(HWND hostHwnd)`：用户按下宿主为该插件绑定的全局快捷键时触发。
 
-#### B. 宿主提供给插件的标准服务（`SonicHostAPI` 演进规划）
+#### B. 宿主提供给插件的标准服务（`SonicHostAPI`）
 - `GetDataDir(buf, chars)`：获取统一数据目录，插件私有数据统一存放在 `<data>/plugins/<plugin_id>/` 下，禁止污染主程序目录。
 - `SetPopupActive(BOOL)`：通知宿主插件浮窗状态，防止主程序贴边误收起。
 - `RequestPluginBarRefresh()`：通知宿主刷新插件栏状态（如角标计数、在线状态）。
-- *(v2 规划)* `GetThemePalette(SonicThemeColors* out)`：获取当前浅色/深色主题色表，并配合 `OnThemeChanged` 回调，使插件浮窗视觉与主程序 100% 统一。
+- `GetAppearance(BOOL* outIsDark, uint8_t* outAlpha)`：**已落地（必接）**。获取主程序当前浅色/深色主题（`outIsDark`）与透明度（`outAlpha`，范围 `102..255`）。当用户在设置中心实时切换主题或拖动透明度时，宿主会通过管道向所有运行中的插件广播 `SONIC_PLUGIN_MSG_APPEARANCE_CHANGED`（`WM_APP + 250`，`wParam = isDark`，`lParam = alpha`）。
+
+#### B.1 插件适配全局主题与透明度编写规范（硬性要求）
+所有带界面的原生 DLL 插件必须严格遵守以下 4 条，确保与主程序视觉浑然一体：
+1. **建窗前拉取初始外观**：调用 `g_host.GetAppearance(&isDark, &alpha)` 初始化色板与透明度。
+2. **开启分层透明度**：创建顶层窗口时添加 `WS_EX_LAYERED` 扩展样式，并调用 `SetLayeredWindowAttributes(hwnd, 0, alpha, LWA_ALPHA)`。
+3. **响应实时外观变更消息**：在窗口过程处理 `SONIC_PLUGIN_MSG_APPEARANCE_CHANGED`，立即更新 `g_isDark` / `g_alpha`、刷新 `SetLayeredWindowAttributes`、重建子控件画刷并触发重绘。
+4. **深色模式子控件配色**：凡内嵌 Win32 `EDIT` / `LISTBOX` / `STATIC` 控件，必须处理 `WM_CTLCOLOREDIT` / `WM_CTLCOLORSTATIC` 返回深色背景画刷与浅色文字，严禁在深色模式下出现刺眼白底输入框。
+   ```cpp
+   // 推荐深色/浅色基准色板（与主程序 Theme.h 对齐）
+   // 深色：背景 #1E2025 / 标题栏 #252830 / 边框 #3A3F4B / 主文 #F3F4F6 / 次文 #9CA3AF / 强调 #60A5FA / 输入框 #272B34
+   // 浅色：背景 #FFFFFF / 标题栏 #F7F8FA / 边框 #E5E7EB / 主文 #111827 / 次文 #64748B / 强调 #2563EB / 输入框 #FFFFFF
+   case SONIC_PLUGIN_MSG_APPEARANCE_CHANGED:
+       g_isDark = (wParam != 0);
+       g_alpha = static_cast<uint8_t>(lParam);
+       SetLayeredWindowAttributes(hwnd, 0, g_alpha, LWA_ALPHA);
+       InvalidateRect(hwnd, nullptr, TRUE);
+       return 0;
+   ```
 - *(v2 规划)* `PostToMainThread(void (WINAPI* fn)(void*), void* userData)`：供后台线程（搜索结果、AI 流式回复）安全切回 UI 线程刷新界面。
 - *(v2 规划)* `AtomicWriteFile(const wchar_t* path, const void* data, uint32_t bytes)`：复用宿主原子写盘能力（`.tmp` + `FlushFileBuffers` + `MoveFileExW`），防止插件配置截断。
 

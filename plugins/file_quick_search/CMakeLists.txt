@@ -2,6 +2,7 @@ cmake_minimum_required(VERSION 3.12)
 
 add_library(FileQuickSearch SHARED
     FileIndexEngine.cpp
+    ContentSearchEngine.cpp
     FileQuickSearchPlugin.cpp
 )
 
@@ -17,6 +18,8 @@ target_link_libraries(FileQuickSearch PRIVATE
     dwmapi
     shell32
     ole32
+    oleaut32
+    uuid
     user32
     gdi32
     psapi

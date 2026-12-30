@@ -148,6 +148,13 @@ LRESULT CALLBACK HostCtrlWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPar
     case kMsgHostAppearance:
         EnumThreadWindows(GetCurrentThreadId(), &BroadcastAppearanceEnumProc, 0);
         return 0;
+    case WM_TIMER:
+        if (wParam == 1) {
+            KillTimer(hwnd, 1);
+            SetProcessWorkingSetSize(GetCurrentProcess(), static_cast<SIZE_T>(-1), static_cast<SIZE_T>(-1));
+            return 0;
+        }
+        break;
     case kMsgHostUnload:
         g_hostExiting = true;
         SafeHostOnUnload(g_hostApiPtr);
@@ -255,8 +262,8 @@ int RunPluginHostMode(HINSTANCE hInstance, int argc, LPWSTR* argv) {
                        cleanField(g_hostApiPtr->name) + "|" +
                        cleanField(g_hostApiPtr->description) + "\n";
     WritePipeOverlapped(hPipe, meta.data(), static_cast<DWORD>(meta.size()), 1500);
-    // 插件初始化完成后立即收缩工作集（参考 YGShot trimWorkingSet），最小化常驻物理内存
-    SetProcessWorkingSetSize(GetCurrentProcess(), static_cast<SIZE_T>(-1), static_cast<SIZE_T>(-1));
+    // 延迟 30 秒空闲后再温和收缩工作集，避免启动刚完就把 D2D/插件代码页踢出导致首次打开有延迟
+    SetTimer(g_hostCtrlHwnd, 1, 30000, nullptr);
 
     std::thread reader([&]() {
         std::string acc;

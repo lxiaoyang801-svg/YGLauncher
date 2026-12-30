@@ -915,7 +915,10 @@ void HidePopup() {
     if (h && IsWindow(h)) {
         DestroyWindow(h);
     }
-    SetProcessWorkingSetSize(GetCurrentProcess(), static_cast<SIZE_T>(-1), static_cast<SIZE_T>(-1));
+    // 延迟 30 秒空闲再修剪工作集，避免连续开关剪贴板窗口发生缺页延迟（规则第 13 条）
+    if (g_listenerHwnd && IsWindow(g_listenerHwnd)) {
+        SetTimer(g_listenerHwnd, 201, 30000, nullptr);
+    }
     if (g_host.SetPopupActive) {
         g_host.SetPopupActive(FALSE);
     }
@@ -1272,6 +1275,13 @@ LRESULT CALLBACK SearchEditSubclassProc(HWND hwnd, UINT msg, WPARAM wParam, LPAR
 LRESULT CALLBACK ListenerWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
     if (msg == WM_CLIPBOARDUPDATE) {
         CaptureClipboardNow();
+        return 0;
+    }
+    if (msg == WM_TIMER && wParam == 201) {
+        KillTimer(hwnd, 201);
+        if (!g_popupHwnd) {
+            SetProcessWorkingSetSize(GetCurrentProcess(), static_cast<SIZE_T>(-1), static_cast<SIZE_T>(-1));
+        }
         return 0;
     }
     return DefWindowProcW(hwnd, msg, wParam, lParam);

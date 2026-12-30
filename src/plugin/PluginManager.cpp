@@ -931,7 +931,6 @@ void PluginManager::LaunchPythonScript(const std::wstring& pyPath) {
 
 void PluginManager::TriggerPlugin(size_t index, HWND hostHwnd, RECT anchorRectScreen) {
     if (index >= m_entries.size()) return;
-    CheckPluginHealth();
 
     auto& entry = m_entries[index];
     if (entry.disabled) return;

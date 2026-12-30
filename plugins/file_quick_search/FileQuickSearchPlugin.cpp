@@ -1,3 +1,4 @@
+#include "ContentSearchEngine.h"
 #include "FileIndexEngine.h"
 #include "LauncherPluginAPI.h"
 
@@ -9,6 +10,7 @@
 #include <psapi.h>
 #include <shellapi.h>
 #include <shlobj.h>
+#include <shobjidl.h>
 #include <wincodec.h>
 #include <wrl/client.h>
 
@@ -25,14 +27,18 @@ using Microsoft::WRL::ComPtr;
 namespace {
 
 constexpr const wchar_t* kWndClass = L"YGFileQuickSearchWnd";
+constexpr const wchar_t* kIdleWndClass = L"YGFileQuickSearchIdleWnd";
 constexpr int kSearchEditId = 3101;
 constexpr UINT_PTR kTimerSearchDebounce = 1;
+constexpr UINT_PTR kTimerIdleTrim = 202;
 constexpr UINT kMsgIndexUpdated = WM_APP + 51;
+constexpr UINT kMsgDeferredSearch = WM_APP + 52;
+constexpr UINT kMsgContentUpdated = WM_APP + 53;
 
-constexpr float kDefaultW = 780.0f;
-constexpr float kDefaultH = 540.0f;
-constexpr float kMinW = 560.0f;
-constexpr float kMinH = 380.0f;
+constexpr float kDefaultW = 800.0f;
+constexpr float kDefaultH = 550.0f;
+constexpr float kMinW = 580.0f;
+constexpr float kMinH = 390.0f;
 constexpr float kTitleH = 38.0f;
 constexpr float kSearchBarH = 44.0f;
 constexpr float kTabBarH = 32.0f;
@@ -41,10 +47,17 @@ constexpr float kStatusBarH = 28.0f;
 constexpr float kRowH = 32.0f;
 constexpr float kPreviewW = 280.0f;
 
+enum class SearchMode : int {
+    FileName = 0,
+    DocContent = 1
+};
+
 HINSTANCE g_hInst = nullptr;
 SonicHostAPI g_host = {};
 fqs::FileIndexEngine g_engine;
+fqs::ContentSearchEngine g_contentEngine;
 
+HWND g_idleHwnd = nullptr; // 负责 30 秒空闲温和瘦身定时器（不阻塞开窗）
 HWND g_hwnd = nullptr;
 HWND g_editHwnd = nullptr;
 WNDPROC g_origEditProc = nullptr;
@@ -53,6 +66,70 @@ HBRUSH g_editBgBrush = nullptr;
 UINT g_dpi = 96;
 bool g_isDark = false;
 uint8_t g_alpha = 255;
+
+// 文件对话框快跳目标句柄（呼出前检测到前台是 #32770 打开/另存为对话框时记录）
+HWND g_targetFileDialog = nullptr;
+
+// 搜索模式与查询状态
+SearchMode g_mode = SearchMode::FileName;
+std::wstring g_queryText;
+std::wstring g_contentRootDir;
+fqs::FilterMode g_filterMode = fqs::FilterMode::All;
+bool g_useRegex = false;
+fqs::SortColumn g_sortCol = fqs::SortColumn::Name;
+bool g_sortAsc = true;
+bool g_hasManualSort = false;
+std::atomic<uint64_t> g_searchGen{ 0 };
+std::vector<fqs::SearchHit> g_hits;
+double g_lastSearchMs = 0.0;
+
+// 文档内容搜结果
+std::vector<fqs::ContentHit> g_contentHits;
+fqs::ContentSearchStats g_contentStats;
+
+// 列表滚动与交互状态
+float g_scrollY = 0.0f;
+int g_selectedRow = 0;
+int g_hoverRow = -1;
+int g_hoverTab = -1;
+bool g_hoverClose = false;
+bool g_hoverRebuild = false;
+bool g_hoverRegex = false;
+bool g_hoverPreviewBtn = false;
+bool g_hoverBrowseDir = false;
+bool g_hoverRunContent = false;
+
+// 预览面板状态（QuickLook 轻量预览）
+bool g_previewOpen = false;
+std::wstring g_previewPath;
+std::wstring g_previewText;
+ComPtr<ID2D1Bitmap> g_previewImage;
+
+// 点击区域缓存（DIP）
+D2D1_RECT_F g_rcModeFile = {};
+D2D1_RECT_F g_rcModeDoc = {};
+D2D1_RECT_F g_rcCloseBtn = {};
+D2D1_RECT_F g_rcRebuildBtn = {};
+D2D1_RECT_F g_rcPreviewToggle = {};
+D2D1_RECT_F g_rcRegexBtn = {};
+D2D1_RECT_F g_rcBrowseDirBtn = {};
+D2D1_RECT_F g_rcRunContentBtn = {};
+D2D1_RECT_F g_tabRects[8] = {};
+D2D1_RECT_F g_colRects[4] = {};
+
+// D2D / WIC / 图标缓存
+ComPtr<IWICImagingFactory> g_wicFactory;
+ComPtr<ID2D1Factory> g_d2dFactory;
+ComPtr<IDWriteFactory> g_dwriteFactory;
+ComPtr<ID2D1HwndRenderTarget> g_rt;
+ComPtr<ID2D1SolidColorBrush> g_brush;
+ComPtr<IDWriteTextFormat> g_fmtTitle;
+ComPtr<IDWriteTextFormat> g_fmtBody;
+ComPtr<IDWriteTextFormat> g_fmtMeta;
+ComPtr<IDWriteTextFormat> g_fmtCenter;
+ComPtr<IDWriteTextFormat> g_fmtCode;
+std::unordered_map<std::wstring, HICON> g_extHIconCache;         // 跨窗口复用，避免重复调 SHGetFileInfoW
+std::unordered_map<std::wstring, ComPtr<ID2D1Bitmap>> g_extIconCache;
 
 struct FqsPalette {
     uint32_t bg, headerBg, border, textPrimary, textMuted, accent;
@@ -75,6 +152,24 @@ FqsPalette GetFqsPalette() {
     };
 }
 
+D2D1_COLOR_F Hex(uint32_t rgb, float a = 1.0f) {
+    return D2D1::ColorF(
+        static_cast<float>((rgb >> 16) & 0xFF) / 255.0f,
+        static_cast<float>((rgb >> 8) & 0xFF) / 255.0f,
+        static_cast<float>(rgb & 0xFF) / 255.0f, a);
+}
+
+float PxToDip(float px) { return px * (96.0f / static_cast<float>(g_dpi)); }
+float DipToPx(float dip) { return dip * (static_cast<float>(g_dpi) / 96.0f); }
+bool PtInRectF(float x, float y, const D2D1_RECT_F& r) {
+    return x >= r.left && x <= r.right && y >= r.top && y <= r.bottom;
+}
+float ListTopDip() { return kTitleH + kSearchBarH + kTabBarH + kColHeaderH; }
+
+size_t CurrentResultCount() {
+    return (g_mode == SearchMode::FileName) ? g_hits.size() : g_contentHits.size();
+}
+
 void SyncAppearanceFromHost() {
     if (g_host.GetAppearance) {
         BOOL dk = FALSE;
@@ -88,79 +183,12 @@ void SyncAppearanceFromHost() {
 void ApplyWindowAppearance(HWND hwnd) {
     if (!hwnd || !IsWindow(hwnd)) return;
     LONG_PTR ex = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
-    if (!(ex & WS_EX_LAYERED)) {
-        SetWindowLongPtrW(hwnd, GWL_EXSTYLE, ex | WS_EX_LAYERED);
-    }
+    if (!(ex & WS_EX_LAYERED)) SetWindowLongPtrW(hwnd, GWL_EXSTYLE, ex | WS_EX_LAYERED);
     SetLayeredWindowAttributes(hwnd, 0, g_alpha, LWA_ALPHA);
     if (g_editBgBrush) { DeleteObject(g_editBgBrush); g_editBgBrush = nullptr; }
     InvalidateRect(hwnd, nullptr, TRUE);
-    if (g_editHwnd && IsWindow(g_editHwnd)) {
-        InvalidateRect(g_editHwnd, nullptr, TRUE);
-    }
+    if (g_editHwnd && IsWindow(g_editHwnd)) InvalidateRect(g_editHwnd, nullptr, TRUE);
 }
-
-// 查询与结果状态
-std::wstring g_queryText;
-fqs::FilterMode g_filterMode = fqs::FilterMode::All;
-bool g_useRegex = false;
-fqs::SortColumn g_sortCol = fqs::SortColumn::Name;
-bool g_sortAsc = true;
-bool g_hasManualSort = false;
-std::atomic<uint64_t> g_searchGen{ 0 };
-std::vector<fqs::SearchHit> g_hits;
-double g_lastSearchMs = 0.0;
-
-// 列表滚动与交互状态
-float g_scrollY = 0.0f;
-int g_selectedRow = 0;
-int g_hoverRow = -1;
-int g_hoverTab = -1;
-bool g_hoverClose = false;
-bool g_hoverRebuild = false;
-bool g_hoverRegex = false;
-bool g_hoverPreviewBtn = false;
-
-// 预览面板状态（QuickLook 轻量预览）
-bool g_previewOpen = false;
-std::wstring g_previewPath;
-std::wstring g_previewText;
-ComPtr<ID2D1Bitmap> g_previewImage;
-
-// 点击区域缓存（DIP）
-D2D1_RECT_F g_rcCloseBtn = {};
-D2D1_RECT_F g_rcRebuildBtn = {};
-D2D1_RECT_F g_rcPreviewToggle = {};
-D2D1_RECT_F g_rcRegexBtn = {};
-D2D1_RECT_F g_tabRects[8] = {};
-D2D1_RECT_F g_colRects[4] = {};
-
-// D2D / WIC / 图标缓存（关窗即全部释放）
-ComPtr<IWICImagingFactory> g_wicFactory;
-ComPtr<ID2D1Factory> g_d2dFactory;
-ComPtr<IDWriteFactory> g_dwriteFactory;
-ComPtr<ID2D1HwndRenderTarget> g_rt;
-ComPtr<ID2D1SolidColorBrush> g_brush;
-ComPtr<IDWriteTextFormat> g_fmtTitle;
-ComPtr<IDWriteTextFormat> g_fmtBody;
-ComPtr<IDWriteTextFormat> g_fmtMeta;
-ComPtr<IDWriteTextFormat> g_fmtCenter;
-ComPtr<IDWriteTextFormat> g_fmtCode;
-std::unordered_map<std::wstring, ComPtr<ID2D1Bitmap>> g_extIconCache;
-
-D2D1_COLOR_F Hex(uint32_t rgb, float a = 1.0f) {
-    return D2D1::ColorF(
-        static_cast<float>((rgb >> 16) & 0xFF) / 255.0f,
-        static_cast<float>((rgb >> 8) & 0xFF) / 255.0f,
-        static_cast<float>(rgb & 0xFF) / 255.0f, a);
-}
-
-float PxToDip(float px) { return px * (96.0f / static_cast<float>(g_dpi)); }
-float DipToPx(float dip) { return dip * (static_cast<float>(g_dpi) / 96.0f); }
-bool PtInRectF(float x, float y, const D2D1_RECT_F& r) {
-    return x >= r.left && x <= r.right && y >= r.top && y <= r.bottom;
-}
-
-float ListTopDip() { return kTitleH + kSearchBarH + kTabBarH + kColHeaderH; }
 
 bool EnsureWic() {
     if (g_wicFactory) return true;
@@ -181,6 +209,100 @@ std::wstring GetSnapshotFilePath() {
     return sub + L"\\index.bin";
 }
 
+void EnsureDefaultContentDir() {
+    if (!g_contentRootDir.empty()) return;
+    PWSTR p = nullptr;
+    if (SUCCEEDED(SHGetKnownFolderPath(FOLDERID_Documents, 0, nullptr, &p)) && p) {
+        g_contentRootDir = p;
+        CoTaskMemFree(p);
+    } else if (SUCCEEDED(SHGetKnownFolderPath(FOLDERID_Desktop, 0, nullptr, &p)) && p) {
+        g_contentRootDir = p;
+        CoTaskMemFree(p);
+    }
+}
+
+// ==================== 文件对话框快跳（#32770 打开/另存为弹窗识别与跳转） ====================
+
+HWND FindFileDialogEditControl(HWND dlg) {
+    if (!dlg || !IsWindow(dlg)) return nullptr;
+    HWND comboEx = FindWindowExW(dlg, nullptr, L"ComboBoxEx32", nullptr);
+    if (comboEx) {
+        HWND combo = FindWindowExW(comboEx, nullptr, L"ComboBox", nullptr);
+        if (combo) {
+            HWND ed = FindWindowExW(combo, nullptr, L"Edit", nullptr);
+            if (ed) return ed;
+        }
+    }
+    HWND ed = GetDlgItem(dlg, 1148);
+    if (ed && IsWindow(ed)) {
+        wchar_t cls[32] = {};
+        GetClassNameW(ed, cls, _countof(cls));
+        if (_wcsicmp(cls, L"Edit") == 0) return ed;
+        HWND sub = FindWindowExW(ed, nullptr, L"ComboBox", nullptr);
+        if (sub) {
+            HWND subEd = FindWindowExW(sub, nullptr, L"Edit", nullptr);
+            if (subEd) return subEd;
+        }
+    }
+    ed = GetDlgItem(dlg, 1152);
+    if (ed && IsWindow(ed)) return ed;
+    return nullptr;
+}
+
+bool IsSystemFileDialog(HWND hwnd) {
+    if (!hwnd || !IsWindow(hwnd) || !IsWindowVisible(hwnd)) return false;
+    wchar_t cls[64] = {};
+    if (GetClassNameW(hwnd, cls, _countof(cls)) == 0) return false;
+    if (wcscmp(cls, L"#32770") != 0) return false;
+    return FindFileDialogEditControl(hwnd) != nullptr;
+}
+
+void CloseSearchWindow();
+
+bool JumpToTargetFileDialog(const std::wstring& targetPath) {
+    HWND dlg = g_targetFileDialog;
+    if (!dlg || !IsWindow(dlg)) return false;
+    HWND edit = FindFileDialogEditControl(dlg);
+    if (!edit) return false;
+
+    CloseSearchWindow();
+    SetForegroundWindow(dlg);
+    Sleep(30);
+    SendMessageW(edit, WM_SETTEXT, 0, reinterpret_cast<LPARAM>(targetPath.c_str()));
+    // 触发文件对话框的“确定/打开”按钮完成目录跳转或文件选中
+    HWND okBtn = GetDlgItem(dlg, IDOK);
+    if (okBtn && IsWindow(okBtn)) {
+        PostMessageW(dlg, WM_COMMAND, MAKEWPARAM(IDOK, BN_CLICKED), reinterpret_cast<LPARAM>(okBtn));
+    } else {
+        PostMessageW(edit, WM_KEYDOWN, VK_RETURN, 0);
+        PostMessageW(edit, WM_KEYUP, VK_RETURN, 0);
+    }
+    return true;
+}
+
+bool BrowseFolderDialog(HWND owner, std::wstring& outPath) {
+    ComPtr<IFileDialog> pfd;
+    if (FAILED(CoCreateInstance(CLSID_FileOpenDialog, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&pfd)))) {
+        return false;
+    }
+    DWORD opts = 0;
+    pfd->GetOptions(&opts);
+    pfd->SetOptions(opts | FOS_PICKFOLDERS | FOS_FORCEFILESYSTEM);
+    pfd->SetTitle(L"选择要搜索文档内容的文件夹");
+    if (SUCCEEDED(pfd->Show(owner))) {
+        ComPtr<IShellItem> item;
+        if (SUCCEEDED(pfd->GetResult(&item))) {
+            PWSTR p = nullptr;
+            if (SUCCEEDED(item->GetDisplayName(SIGDN_FILESYSPATH, &p)) && p) {
+                outPath = p;
+                CoTaskMemFree(p);
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
 // ==================== 文件操作与剪贴板 ====================
 
 bool CopyTextToClipboard(const std::wstring& text) {
@@ -190,10 +312,7 @@ bool CopyTextToClipboard(const std::wstring& text) {
     HGLOBAL hMem = GlobalAlloc(GMEM_MOVEABLE, bytes);
     if (!hMem) { CloseClipboard(); return false; }
     void* ptr = GlobalLock(hMem);
-    if (ptr) {
-        std::memcpy(ptr, text.c_str(), bytes);
-        GlobalUnlock(hMem);
-    }
+    if (ptr) { std::memcpy(ptr, text.c_str(), bytes); GlobalUnlock(hMem); }
     bool ok = (SetClipboardData(CF_UNICODETEXT, hMem) != nullptr);
     if (!ok) GlobalFree(hMem);
     CloseClipboard();
@@ -220,16 +339,37 @@ bool CopyFileToClipboard(const std::wstring& path) {
     return ok;
 }
 
+bool GetSelectedItemPaths(std::wstring& outFull, std::wstring& outDir, bool& outIsDir) {
+    if (g_mode == SearchMode::FileName) {
+        if (g_selectedRow < 0 || g_selectedRow >= static_cast<int>(g_hits.size())) return false;
+        outFull = g_hits[g_selectedRow].fullPath;
+        outDir = g_hits[g_selectedRow].dirPath;
+        outIsDir = g_hits[g_selectedRow].isDir;
+        return true;
+    }
+    if (g_selectedRow < 0 || g_selectedRow >= static_cast<int>(g_contentHits.size())) return false;
+    outFull = g_contentHits[g_selectedRow].fullPath;
+    outDir = g_contentHits[g_selectedRow].dirPath;
+    outIsDir = false;
+    return true;
+}
+
 void OpenSelectedItem(bool revealInFolder, bool runAsAdmin = false) {
-    if (g_selectedRow < 0 || g_selectedRow >= static_cast<int>(g_hits.size())) return;
-    const auto& hit = g_hits[g_selectedRow];
+    std::wstring full, dir;
+    bool isDir = false;
+    if (!GetSelectedItemPaths(full, dir, isDir)) return;
+
+    // 文件对话框快跳模式：按 Enter 直接跳转到打开/另存为对话框
+    if (!revealInFolder && !runAsAdmin && g_targetFileDialog && IsWindow(g_targetFileDialog)) {
+        if (JumpToTargetFileDialog(full)) return;
+    }
+
     if (revealInFolder) {
-        std::wstring param = L"/select,\"" + hit.fullPath + L"\"";
+        std::wstring param = L"/select,\"" + full + L"\"";
         ShellExecuteW(nullptr, L"open", L"explorer.exe", param.c_str(), nullptr, SW_SHOWNORMAL);
     } else {
         ShellExecuteW(nullptr, runAsAdmin ? L"runas" : L"open",
-                      hit.fullPath.c_str(), nullptr,
-                      hit.isDir ? nullptr : hit.dirPath.c_str(), SW_SHOWNORMAL);
+                      full.c_str(), nullptr, isDir ? nullptr : dir.c_str(), SW_SHOWNORMAL);
     }
 }
 
@@ -273,8 +413,18 @@ void UpdatePreviewForSelection() {
     g_previewText.clear();
     g_previewPath.clear();
     if (!g_previewOpen) return;
-    if (g_selectedRow < 0 || g_selectedRow >= static_cast<int>(g_hits.size())) return;
 
+    if (g_mode == SearchMode::DocContent) {
+        if (g_selectedRow < 0 || g_selectedRow >= static_cast<int>(g_contentHits.size())) return;
+        const auto& h = g_contentHits[g_selectedRow];
+        g_previewPath = h.fullPath;
+        g_previewText = L"文档：" + h.name + L"\r\n位置：" + h.dirPath +
+                        (h.lineNumber > 0 ? (L"\r\n命中行：第 " + std::to_wstring(h.lineNumber) + L" 行") : L"") +
+                        L"\r\n\r\n命中片段：\r\n" + h.snippet;
+        return;
+    }
+
+    if (g_selectedRow < 0 || g_selectedRow >= static_cast<int>(g_hits.size())) return;
     auto& hit = g_hits[g_selectedRow];
     fqs::FileIndexEngine::EnsureHitMetadata(hit);
     g_previewPath = hit.fullPath;
@@ -303,7 +453,6 @@ void UpdatePreviewForSelection() {
         return;
     }
 
-    // 常见文本/代码文件读取前 6KB 预览
     bool isTextLike = (ext == L"txt" || ext == L"md" || ext == L"json" || ext == L"xml" || ext == L"ini" ||
                        ext == L"log" || ext == L"csv" || ext == L"bat" || ext == L"cmd" || ext == L"ps1" ||
                        ext == L"cpp" || ext == L"h" || ext == L"hpp" || ext == L"c" || ext == L"py" ||
@@ -327,15 +476,12 @@ void UpdatePreviewForSelection() {
             }
             CloseHandle(hFile);
         }
-        if (g_previewText.empty()) {
-            g_previewText = L"(空文件或无法以 UTF-8 预览)";
-        }
+        if (g_previewText.empty()) g_previewText = L"(空文件或无法以 UTF-8 预览)";
         return;
     }
 
     g_previewText = L"名称：" + hit.name + L"\r\n大小：" + hit.sizeText +
-                    L"\r\n修改时间：" + hit.timeText + L"\r\n路径：\r\n" + hit.dirPath +
-                    L"\r\n\r\n提示：按 Enter 打开文件，Ctrl+Enter 定位文件夹";
+                    L"\r\n修改时间：" + hit.timeText + L"\r\n路径：\r\n" + hit.dirPath;
 }
 
 // ==================== 搜索执行与排序 ====================
@@ -344,36 +490,33 @@ void ApplyManualSort() {
     if (!g_hasManualSort || g_hits.size() <= 1) return;
     if (g_sortCol == fqs::SortColumn::Size || g_sortCol == fqs::SortColumn::Modified) {
         size_t limit = std::min<size_t>(g_hits.size(), 600);
-        for (size_t i = 0; i < limit; ++i) {
-            fqs::FileIndexEngine::EnsureHitMetadata(g_hits[i]);
-        }
+        for (size_t i = 0; i < limit; ++i) fqs::FileIndexEngine::EnsureHitMetadata(g_hits[i]);
     }
     std::stable_sort(g_hits.begin(), g_hits.end(), [](const fqs::SearchHit& a, const fqs::SearchHit& b) {
         int cmp = 0;
         switch (g_sortCol) {
-        case fqs::SortColumn::Name:
-            cmp = _wcsicmp(a.name.c_str(), b.name.c_str());
-            break;
-        case fqs::SortColumn::Path:
-            cmp = _wcsicmp(a.dirPath.c_str(), b.dirPath.c_str());
-            break;
-        case fqs::SortColumn::Size:
-            cmp = (a.fileSize < b.fileSize) ? -1 : (a.fileSize > b.fileSize ? 1 : 0);
-            break;
-        case fqs::SortColumn::Modified:
-            cmp = CompareFileTime(&a.lastWriteTime, &b.lastWriteTime);
-            break;
+        case fqs::SortColumn::Name: cmp = _wcsicmp(a.name.c_str(), b.name.c_str()); break;
+        case fqs::SortColumn::Path: cmp = _wcsicmp(a.dirPath.c_str(), b.dirPath.c_str()); break;
+        case fqs::SortColumn::Size: cmp = (a.fileSize < b.fileSize) ? -1 : (a.fileSize > b.fileSize ? 1 : 0); break;
+        case fqs::SortColumn::Modified: cmp = CompareFileTime(&a.lastWriteTime, &b.lastWriteTime); break;
         }
         return g_sortAsc ? (cmp < 0) : (cmp > 0);
     });
 }
 
 void RunSearchNow() {
+    if (g_mode == SearchMode::DocContent) {
+        EnsureDefaultContentDir();
+        g_contentEngine.StartSearch(g_contentRootDir, g_queryText, g_useRegex, []() {
+            HWND h = g_hwnd;
+            if (h && IsWindow(h)) PostMessageW(h, kMsgContentUpdated, 0, 0);
+        });
+        return;
+    }
+
     uint64_t gen = g_searchGen.fetch_add(1) + 1;
     g_engine.Search(g_queryText, g_filterMode, g_useRegex, gen, g_searchGen, g_hits, g_lastSearchMs, 1500);
-    if (g_hasManualSort) {
-        ApplyManualSort();
-    }
+    if (g_hasManualSort) ApplyManualSort();
     g_scrollY = 0.0f;
     g_selectedRow = g_hits.empty() ? -1 : 0;
     g_hoverRow = -1;
@@ -393,41 +536,37 @@ void EnsureRowVisible(int row) {
     else if (rowBottom > g_scrollY + viewH) g_scrollY = rowBottom - viewH;
 }
 
-// ==================== Direct2D 资源与系统小图标懒加载 ====================
+// ==================== Direct2D 资源与跨窗复用的 HICON 缓存 ====================
 
 void ReleaseWindowD2DResources() {
     g_extIconCache.clear();
     g_previewImage.Reset();
     g_brush.Reset();
     g_rt.Reset();
-    if (g_editFont) {
-        DeleteObject(g_editFont);
-        g_editFont = nullptr;
-    }
-    if (g_editBgBrush) {
-        DeleteObject(g_editBgBrush);
-        g_editBgBrush = nullptr;
-    }
+    if (g_editFont) { DeleteObject(g_editFont); g_editFont = nullptr; }
+    if (g_editBgBrush) { DeleteObject(g_editBgBrush); g_editBgBrush = nullptr; }
 }
 
 void CloseSearchWindow() {
+    g_contentEngine.Stop();
     HWND h = g_hwnd;
     g_hwnd = nullptr;
     g_editHwnd = nullptr;
     g_origEditProc = nullptr;
+    g_targetFileDialog = nullptr;
     g_hits.clear();
     g_hits.shrink_to_fit();
+    g_contentHits.clear();
     g_previewOpen = false;
     g_previewText.clear();
     g_previewPath.clear();
     ReleaseWindowD2DResources();
-    if (h && IsWindow(h)) {
-        DestroyWindow(h);
+    if (h && IsWindow(h)) DestroyWindow(h);
+    // 延迟 30 秒空闲再温和修剪工作集，确保连续开关窗口 <15ms 秒弹（规则第 13 条）
+    if (g_idleHwnd && IsWindow(g_idleHwnd)) {
+        SetTimer(g_idleHwnd, kTimerIdleTrim, 30000, nullptr);
     }
-    SetProcessWorkingSetSize(GetCurrentProcess(), static_cast<SIZE_T>(-1), static_cast<SIZE_T>(-1));
-    if (g_host.SetPopupActive) {
-        g_host.SetPopupActive(FALSE);
-    }
+    if (g_host.SetPopupActive) g_host.SetPopupActive(FALSE);
 }
 
 bool EnsureD2D(HWND hwnd) {
@@ -457,7 +596,7 @@ bool EnsureD2D(HWND hwnd) {
                 }
             }
         };
-        makeFmt(13.5f, DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_WORD_WRAPPING_NO_WRAP, g_fmtTitle);
+        makeFmt(13.0f, DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_WORD_WRAPPING_NO_WRAP, g_fmtTitle);
         makeFmt(12.0f, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_WORD_WRAPPING_NO_WRAP, g_fmtBody);
         makeFmt(11.0f, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_WORD_WRAPPING_NO_WRAP, g_fmtMeta);
         makeFmt(11.5f, DWRITE_FONT_WEIGHT_MEDIUM, DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_WORD_WRAPPING_NO_WRAP, g_fmtCenter);
@@ -481,33 +620,49 @@ bool EnsureD2D(HWND hwnd) {
     return true;
 }
 
-ID2D1Bitmap* GetExtSmallIcon(const fqs::SearchHit& hit) {
+ID2D1Bitmap* GetExtSmallIcon(const std::wstring& name, bool isDir) {
     if (!g_rt || !EnsureWic()) return nullptr;
-    std::wstring key = hit.isDir ? L"<dir>" : (L"." + GetLowerExt(hit.name));
+    std::wstring key = isDir ? L"<dir>" : (L"." + GetLowerExt(name));
     auto it = g_extIconCache.find(key);
     if (it != g_extIconCache.end()) return it->second.Get();
-    if (g_extIconCache.size() > 160) g_extIconCache.clear();
 
-    SHFILEINFOW sfi = {};
-    DWORD attrs = hit.isDir ? FILE_ATTRIBUTE_DIRECTORY : FILE_ATTRIBUTE_NORMAL;
-    std::wstring probe = hit.isDir ? L"folder" : (L"file" + key);
-    if (SHGetFileInfoW(probe.c_str(), attrs, &sfi, sizeof(sfi),
-                       SHGFI_ICON | SHGFI_SMALLICON | SHGFI_USEFILEATTRIBUTES) && sfi.hIcon) {
-        ComPtr<IWICBitmap> wicBmp;
-        ComPtr<IWICFormatConverter> conv;
-        ComPtr<ID2D1Bitmap> d2dBmp;
-        if (SUCCEEDED(g_wicFactory->CreateBitmapFromHICON(sfi.hIcon, &wicBmp)) &&
-            SUCCEEDED(g_wicFactory->CreateFormatConverter(&conv)) &&
-            SUCCEEDED(conv->Initialize(wicBmp.Get(), GUID_WICPixelFormat32bppPBGRA,
-                                       WICBitmapDitherTypeNone, nullptr, 0.0, WICBitmapPaletteTypeMedianCut))) {
-            g_rt->CreateBitmapFromWicBitmap(conv.Get(), nullptr, &d2dBmp);
+    HICON hIcon = nullptr;
+    auto hiIt = g_extHIconCache.find(key);
+    if (hiIt != g_extHIconCache.end()) {
+        hIcon = hiIt->second;
+    } else {
+        SHFILEINFOW sfi = {};
+        DWORD attrs = isDir ? FILE_ATTRIBUTE_DIRECTORY : FILE_ATTRIBUTE_NORMAL;
+        std::wstring probe = isDir ? L"folder" : (L"file" + key);
+        if (SHGetFileInfoW(probe.c_str(), attrs, &sfi, sizeof(sfi),
+                           SHGFI_ICON | SHGFI_SMALLICON | SHGFI_USEFILEATTRIBUTES) && sfi.hIcon) {
+            hIcon = sfi.hIcon;
+            if (g_extHIconCache.size() < 64) {
+                g_extHIconCache[key] = hIcon;
+            }
         }
-        DestroyIcon(sfi.hIcon);
-        if (d2dBmp) {
-            ID2D1Bitmap* raw = d2dBmp.Get();
-            g_extIconCache[key] = std::move(d2dBmp);
-            return raw;
-        }
+    }
+    if (!hIcon) {
+        g_extIconCache[key] = nullptr;
+        return nullptr;
+    }
+
+    ComPtr<IWICBitmap> wicBmp;
+    ComPtr<IWICFormatConverter> conv;
+    ComPtr<ID2D1Bitmap> d2dBmp;
+    if (SUCCEEDED(g_wicFactory->CreateBitmapFromHICON(hIcon, &wicBmp)) &&
+        SUCCEEDED(g_wicFactory->CreateFormatConverter(&conv)) &&
+        SUCCEEDED(conv->Initialize(wicBmp.Get(), GUID_WICPixelFormat32bppPBGRA,
+                                   WICBitmapDitherTypeNone, nullptr, 0.0, WICBitmapPaletteTypeMedianCut))) {
+        g_rt->CreateBitmapFromWicBitmap(conv.Get(), nullptr, &d2dBmp);
+    }
+    if (g_extHIconCache.find(key) == g_extHIconCache.end()) {
+        DestroyIcon(hIcon);
+    }
+    if (d2dBmp) {
+        ID2D1Bitmap* raw = d2dBmp.Get();
+        g_extIconCache[key] = std::move(d2dBmp);
+        return raw;
     }
     g_extIconCache[key] = nullptr;
     return nullptr;
@@ -529,16 +684,13 @@ void LayoutSearchEdit(HWND hwnd) {
 void PaintWindow(HWND hwnd) {
     PAINTSTRUCT ps = {};
     BeginPaint(hwnd, &ps);
-    if (!EnsureD2D(hwnd)) {
-        EndPaint(hwnd, &ps);
-        return;
-    }
+    if (!EnsureD2D(hwnd)) { EndPaint(hwnd, &ps); return; }
 
     RECT rc = {};
     GetClientRect(hwnd, &rc);
     float w = PxToDip(static_cast<float>(rc.right - rc.left));
     float h = PxToDip(static_cast<float>(rc.bottom - rc.top));
-    float listRight = (g_previewOpen && w > 540.0f) ? (w - kPreviewW) : w;
+    float listRight = (g_previewOpen && w > 560.0f) ? (w - kPreviewW) : w;
     float listTop = ListTopDip();
     float listBottom = h - kStatusBarH;
 
@@ -546,18 +698,36 @@ void PaintWindow(HWND hwnd) {
     g_rt->BeginDraw();
     g_rt->Clear(Hex(pal.bg));
 
-    // 1. 顶部标题栏
+    // 1. 顶部标题栏 + 模式切换（文件名快搜 | 文档内容搜）
     g_brush->SetColor(Hex(pal.headerBg));
     g_rt->FillRectangle(D2D1::RectF(0, 0, w, kTitleH), g_brush.Get());
     g_brush->SetColor(Hex(pal.border));
     g_rt->DrawLine(D2D1::Point2F(0, kTitleH - 0.5f), D2D1::Point2F(w, kTitleH - 0.5f), g_brush.Get(), 1.0f);
 
-    g_brush->SetColor(Hex(pal.textPrimary));
-    const wchar_t* titleTxt = L"文件快搜";
-    g_rt->DrawTextW(titleTxt, static_cast<UINT32>(wcslen(titleTxt)), g_fmtTitle.Get(),
-                    D2D1::RectF(14, 0, 160, kTitleH), g_brush.Get());
+    g_rcModeFile = D2D1::RectF(12, 6, 98, kTitleH - 6);
+    g_rcModeDoc = D2D1::RectF(104, 6, 198, kTitleH - 6);
+    bool isFileMode = (g_mode == SearchMode::FileName);
+    g_brush->SetColor(Hex(isFileMode ? pal.tabActiveBg : pal.headerBg));
+    g_rt->FillRoundedRectangle(D2D1::RoundedRect(g_rcModeFile, 6, 6), g_brush.Get());
+    g_brush->SetColor(Hex(isFileMode ? pal.accent : pal.textMuted));
+    g_rt->DrawTextW(L"文件名快搜", 5, g_fmtCenter.Get(), g_rcModeFile, g_brush.Get());
 
-    // 标题栏按钮：预览切换、重建索引、关闭 ×
+    g_brush->SetColor(Hex(!isFileMode ? pal.tabActiveBg : pal.headerBg));
+    g_rt->FillRoundedRectangle(D2D1::RoundedRect(g_rcModeDoc, 6, 6), g_brush.Get());
+    g_brush->SetColor(Hex(!isFileMode ? pal.accent : pal.textMuted));
+    g_rt->DrawTextW(L"文档内容搜", 5, g_fmtCenter.Get(), g_rcModeDoc, g_brush.Get());
+
+    // 文件对话框快跳状态徽章
+    if (g_targetFileDialog && IsWindow(g_targetFileDialog)) {
+        D2D1_RECT_F badge = D2D1::RectF(208, 7, 360, kTitleH - 7);
+        g_brush->SetColor(Hex(pal.tabActiveBg));
+        g_rt->FillRoundedRectangle(D2D1::RoundedRect(badge, 5, 5), g_brush.Get());
+        g_brush->SetColor(Hex(pal.accent));
+        const wchar_t* jb = L"⚡ 对话框快跳已就绪";
+        g_rt->DrawTextW(jb, static_cast<UINT32>(wcslen(jb)), g_fmtCenter.Get(), badge, g_brush.Get());
+    }
+
+    // 标题栏右侧按钮
     g_rcCloseBtn = D2D1::RectF(w - 34, 6, w - 8, kTitleH - 6);
     g_rcRebuildBtn = D2D1::RectF(w - 114, 6, w - 42, kTitleH - 6);
     g_rcPreviewToggle = D2D1::RectF(w - 188, 6, w - 122, kTitleH - 6);
@@ -570,13 +740,14 @@ void PaintWindow(HWND hwnd) {
     const wchar_t* prevLbl = g_previewOpen ? L"预览:开" : L"预览";
     g_rt->DrawTextW(prevLbl, static_cast<UINT32>(wcslen(prevLbl)), g_fmtCenter.Get(), g_rcPreviewToggle, g_brush.Get());
 
-    if (g_hoverRebuild) {
-        g_brush->SetColor(Hex(pal.btnHoverBg));
-        g_rt->FillRoundedRectangle(D2D1::RoundedRect(g_rcRebuildBtn, 5, 5), g_brush.Get());
+    if (isFileMode) {
+        if (g_hoverRebuild) {
+            g_brush->SetColor(Hex(pal.btnHoverBg));
+            g_rt->FillRoundedRectangle(D2D1::RoundedRect(g_rcRebuildBtn, 5, 5), g_brush.Get());
+        }
+        g_brush->SetColor(Hex(pal.accent));
+        g_rt->DrawTextW(L"重建索引", 4, g_fmtCenter.Get(), g_rcRebuildBtn, g_brush.Get());
     }
-    g_brush->SetColor(Hex(pal.accent));
-    const wchar_t* rebLbl = L"重建索引";
-    g_rt->DrawTextW(rebLbl, static_cast<UINT32>(wcslen(rebLbl)), g_fmtCenter.Get(), g_rcRebuildBtn, g_brush.Get());
 
     if (g_hoverClose) {
         g_brush->SetColor(Hex(pal.closeHoverBg));
@@ -588,7 +759,7 @@ void PaintWindow(HWND hwnd) {
     g_rt->DrawLine(D2D1::Point2F(cx - 4.5f, cy - 4.5f), D2D1::Point2F(cx + 4.5f, cy + 4.5f), g_brush.Get(), 1.4f);
     g_rt->DrawLine(D2D1::Point2F(cx + 4.5f, cy - 4.5f), D2D1::Point2F(cx - 4.5f, cy + 4.5f), g_brush.Get(), 1.4f);
 
-    // 2. 搜索框圆角外壳 + 右侧 .* 正则开关
+    // 2. 搜索框圆角外壳 + .* 正则开关
     D2D1_RECT_F searchCapsule = D2D1::RectF(12, kTitleH + 6, w - 50, kTitleH + kSearchBarH - 6);
     g_brush->SetColor(Hex(pal.editBg));
     g_rt->FillRoundedRectangle(D2D1::RoundedRect(searchCapsule, 8, 8), g_brush.Get());
@@ -601,25 +772,49 @@ void PaintWindow(HWND hwnd) {
     g_brush->SetColor(Hex(g_useRegex ? 0xFFFFFF : pal.textMuted));
     g_rt->DrawTextW(L".*", 2, g_fmtCenter.Get(), g_rcRegexBtn, g_brush.Get());
 
-    // 3. 分类标签栏
-    const wchar_t* tabs[8] = { L"全部", L"文件", L"文件夹", L"文档", L"图片", L"视频", L"压缩包", L"程序" };
+    // 3. 第三栏：文件名模式=分类标签；文档内容模式=目标文件夹选择器 + 搜索按钮
     float tabY = kTitleH + kSearchBarH;
-    float tabX = 12.0f;
-    for (int i = 0; i < 8; ++i) {
-        float tw = (i == 2 || i == 6) ? 58.0f : 48.0f;
-        g_tabRects[i] = D2D1::RectF(tabX, tabY + 3, tabX + tw, tabY + kTabBarH - 4);
-        tabX += tw + 5.0f;
-        bool active = (static_cast<int>(g_filterMode) == i);
-        bool hovered = (g_hoverTab == i);
-        if (active || hovered) {
-            g_brush->SetColor(Hex(active ? pal.tabActiveBg : pal.tabHoverBg));
-            g_rt->FillRoundedRectangle(D2D1::RoundedRect(g_tabRects[i], 6, 6), g_brush.Get());
+    if (isFileMode) {
+        const wchar_t* tabs[8] = { L"全部", L"文件", L"文件夹", L"文档", L"图片", L"视频", L"压缩包", L"程序" };
+        float tabX = 12.0f;
+        for (int i = 0; i < 8; ++i) {
+            float tw = (i == 2 || i == 6) ? 58.0f : 48.0f;
+            g_tabRects[i] = D2D1::RectF(tabX, tabY + 3, tabX + tw, tabY + kTabBarH - 4);
+            tabX += tw + 5.0f;
+            bool active = (static_cast<int>(g_filterMode) == i);
+            bool hovered = (g_hoverTab == i);
+            if (active || hovered) {
+                g_brush->SetColor(Hex(active ? pal.tabActiveBg : pal.tabHoverBg));
+                g_rt->FillRoundedRectangle(D2D1::RoundedRect(g_tabRects[i], 6, 6), g_brush.Get());
+            }
+            g_brush->SetColor(Hex(active ? pal.accent : pal.textMuted));
+            g_rt->DrawTextW(tabs[i], static_cast<UINT32>(wcslen(tabs[i])), g_fmtCenter.Get(), g_tabRects[i], g_brush.Get());
         }
-        g_brush->SetColor(Hex(active ? pal.accent : pal.textMuted));
-        g_rt->DrawTextW(tabs[i], static_cast<UINT32>(wcslen(tabs[i])), g_fmtCenter.Get(), g_tabRects[i], g_brush.Get());
+        g_rcBrowseDirBtn = {};
+        g_rcRunContentBtn = {};
+    } else {
+        EnsureDefaultContentDir();
+        g_rcRunContentBtn = D2D1::RectF(w - 86, tabY + 3, w - 12, tabY + kTabBarH - 4);
+        g_rcBrowseDirBtn = D2D1::RectF(w - 172, tabY + 3, w - 92, tabY + kTabBarH - 4);
+
+        std::wstring dirLbl = L"搜索目录：" + g_contentRootDir;
+        g_brush->SetColor(Hex(pal.textMuted));
+        g_rt->DrawTextW(dirLbl.c_str(), static_cast<UINT32>(dirLbl.size()), g_fmtMeta.Get(),
+                        D2D1::RectF(14, tabY, w - 180, tabY + kTabBarH), g_brush.Get());
+
+        g_brush->SetColor(Hex(g_hoverBrowseDir ? pal.btnHoverBg : pal.tabHoverBg));
+        g_rt->FillRoundedRectangle(D2D1::RoundedRect(g_rcBrowseDirBtn, 6, 6), g_brush.Get());
+        g_brush->SetColor(Hex(pal.textPrimary));
+        g_rt->DrawTextW(L"选择目录", 4, g_fmtCenter.Get(), g_rcBrowseDirBtn, g_brush.Get());
+
+        g_brush->SetColor(Hex(pal.accent));
+        g_rt->FillRoundedRectangle(D2D1::RoundedRect(g_rcRunContentBtn, 6, 6), g_brush.Get());
+        g_brush->SetColor(Hex(0xFFFFFF));
+        const wchar_t* runTxt = g_contentStats.isSearching ? L"搜索中..." : L"开始搜索";
+        g_rt->DrawTextW(runTxt, static_cast<UINT32>(wcslen(runTxt)), g_fmtCenter.Get(), g_rcRunContentBtn, g_brush.Get());
     }
 
-    // 4. 列头（名称 / 路径 / 大小 / 修改时间）
+    // 4. 表头
     float hdrY = kTitleH + kSearchBarH + kTabBarH;
     g_brush->SetColor(Hex(pal.headerBg));
     g_rt->FillRectangle(D2D1::RectF(0, hdrY, listRight, hdrY + kColHeaderH), g_brush.Get());
@@ -627,49 +822,67 @@ void PaintWindow(HWND hwnd) {
     g_rt->DrawLine(D2D1::Point2F(0, hdrY + 0.5f), D2D1::Point2F(w, hdrY + 0.5f), g_brush.Get(), 1.0f);
     g_rt->DrawLine(D2D1::Point2F(0, listTop - 0.5f), D2D1::Point2F(listRight, listTop - 0.5f), g_brush.Get(), 1.0f);
 
-    float sizeW = 76.0f;
-    float timeW = 114.0f;
-    float nameW = std::max(140.0f, (listRight - sizeW - timeW) * 0.42f);
-    float pathW = std::max(80.0f, listRight - nameW - sizeW - timeW);
+    if (isFileMode) {
+        float sizeW = 76.0f, timeW = 114.0f;
+        float nameW = std::max(140.0f, (listRight - sizeW - timeW) * 0.42f);
+        float pathW = std::max(80.0f, listRight - nameW - sizeW - timeW);
+        g_colRects[0] = D2D1::RectF(0, hdrY, nameW, listTop);
+        g_colRects[1] = D2D1::RectF(nameW, hdrY, nameW + pathW, listTop);
+        g_colRects[2] = D2D1::RectF(nameW + pathW, hdrY, nameW + pathW + sizeW, listTop);
+        g_colRects[3] = D2D1::RectF(nameW + pathW + sizeW, hdrY, listRight, listTop);
 
-    g_colRects[0] = D2D1::RectF(0, hdrY, nameW, listTop);
-    g_colRects[1] = D2D1::RectF(nameW, hdrY, nameW + pathW, listTop);
-    g_colRects[2] = D2D1::RectF(nameW + pathW, hdrY, nameW + pathW + sizeW, listTop);
-    g_colRects[3] = D2D1::RectF(nameW + pathW + sizeW, hdrY, listRight, listTop);
-
-    const wchar_t* colNames[4] = { L"名称", L"路径", L"大小", L"修改时间" };
-    for (int c = 0; c < 4; ++c) {
-        std::wstring lbl = colNames[c];
-        if (g_hasManualSort && static_cast<int>(g_sortCol) == c) {
-            lbl += g_sortAsc ? L" ▲" : L" ▼";
+        const wchar_t* colNames[4] = { L"名称", L"路径", L"大小", L"修改时间" };
+        for (int c = 0; c < 4; ++c) {
+            std::wstring lbl = colNames[c];
+            if (g_hasManualSort && static_cast<int>(g_sortCol) == c) lbl += g_sortAsc ? L" ▲" : L" ▼";
+            g_brush->SetColor(Hex(pal.textMuted));
+            D2D1_RECT_F r = g_colRects[c];
+            r.left += (c == 0 ? 14.0f : 6.0f);
+            r.right -= 6.0f;
+            g_rt->DrawTextW(lbl.c_str(), static_cast<UINT32>(lbl.size()), g_fmtMeta.Get(), r, g_brush.Get());
         }
-        g_brush->SetColor(Hex(pal.textMuted));
-        D2D1_RECT_F r = g_colRects[c];
-        r.left += (c == 0 ? 14.0f : 6.0f);
-        r.right -= 6.0f;
-        g_rt->DrawTextW(lbl.c_str(), static_cast<UINT32>(lbl.size()), g_fmtMeta.Get(), r, g_brush.Get());
+    } else {
+        float nameW = std::max(150.0f, listRight * 0.28f);
+        float snipW = std::max(180.0f, listRight * 0.46f);
+        g_colRects[0] = D2D1::RectF(0, hdrY, nameW, listTop);
+        g_colRects[1] = D2D1::RectF(nameW, hdrY, nameW + snipW, listTop);
+        g_colRects[2] = D2D1::RectF(nameW + snipW, hdrY, listRight, listTop);
+        g_colRects[3] = {};
+        const wchar_t* colNames[3] = { L"文档名", L"命中正文片段", L"所在目录" };
+        for (int c = 0; c < 3; ++c) {
+            g_brush->SetColor(Hex(pal.textMuted));
+            D2D1_RECT_F r = g_colRects[c];
+            r.left += (c == 0 ? 14.0f : 6.0f);
+            r.right -= 6.0f;
+            g_rt->DrawTextW(colNames[c], static_cast<UINT32>(wcslen(colNames[c])), g_fmtMeta.Get(), r, g_brush.Get());
+        }
     }
 
-    // 5. 虚拟滚动结果列表
+    // 5. 虚拟滚动列表区
     g_rt->PushAxisAlignedClip(D2D1::RectF(0, listTop, listRight, listBottom), D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
+    size_t rowTotal = CurrentResultCount();
 
-    if (g_hits.empty()) {
-        fqs::IndexStatus st = g_engine.GetStatus();
-        std::wstring tip = st.totalEntries == 0
-            ? L"正在后台建立文件索引，请稍候几秒..."
-            : L"没有找到匹配的文件（支持多关键字、拼音首字母、* ? 通配符、目录 # 文件名）";
+    if (rowTotal == 0) {
+        std::wstring tip;
+        if (isFileMode) {
+            fqs::IndexStatus st = g_engine.GetStatus();
+            tip = st.totalEntries == 0
+                ? L"正在后台建立文件索引，请稍候几秒..."
+                : L"没有找到匹配的文件（支持多关键字、拼音首字母、* ? 通配符、目录 # 文件名）";
+        } else {
+            tip = g_contentStats.isSearching
+                ? (L"正在检索文档正文... 已扫描 " + std::to_wstring(g_contentStats.scannedFiles) + L" 个文档")
+                : L"输入要查找的正文关键词后按 Enter 或点「开始搜索」（支持 txt/md/代码/docx/xlsx/pptx/pdf）";
+        }
         g_brush->SetColor(Hex(pal.textMuted));
         g_rt->DrawTextW(tip.c_str(), static_cast<UINT32>(tip.size()), g_fmtBody.Get(),
                         D2D1::RectF(18, listTop + 20, listRight - 18, listTop + 50), g_brush.Get());
     } else {
         int firstRow = std::max(0, static_cast<int>(g_scrollY / kRowH));
         int visCount = static_cast<int>((listBottom - listTop) / kRowH) + 2;
-        int endRow = std::min(static_cast<int>(g_hits.size()), firstRow + visCount);
+        int endRow = std::min(static_cast<int>(rowTotal), firstRow + visCount);
 
         for (int i = firstRow; i < endRow; ++i) {
-            auto& hit = g_hits[i];
-            fqs::FileIndexEngine::EnsureHitMetadata(hit);
-
             float y = listTop + static_cast<float>(i) * kRowH - g_scrollY;
             bool sel = (i == g_selectedRow);
             bool hov = (i == g_hoverRow);
@@ -678,40 +891,51 @@ void PaintWindow(HWND hwnd) {
                 g_rt->FillRectangle(D2D1::RectF(0, y, listRight, y + kRowH), g_brush.Get());
             }
 
-            // 小图标
-            ID2D1Bitmap* icon = GetExtSmallIcon(hit);
-            float iconX = 12.0f;
-            float iconY = y + (kRowH - 16.0f) * 0.5f;
-            if (icon) {
-                g_rt->DrawBitmap(icon, D2D1::RectF(iconX, iconY, iconX + 16.0f, iconY + 16.0f),
-                                 1.0f, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR);
+            if (isFileMode) {
+                auto& hit = g_hits[i];
+                fqs::FileIndexEngine::EnsureHitMetadata(hit);
+                ID2D1Bitmap* icon = GetExtSmallIcon(hit.name, hit.isDir);
+                if (icon) {
+                    float iconY = y + (kRowH - 16.0f) * 0.5f;
+                    g_rt->DrawBitmap(icon, D2D1::RectF(12.0f, iconY, 28.0f, iconY + 16.0f),
+                                     1.0f, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR);
+                }
+                g_brush->SetColor(Hex(pal.textPrimary));
+                g_rt->DrawTextW(hit.name.c_str(), static_cast<UINT32>(hit.name.size()), g_fmtBody.Get(),
+                                D2D1::RectF(34.0f, y, g_colRects[0].right - 6.0f, y + kRowH), g_brush.Get());
+                g_brush->SetColor(Hex(pal.textMuted));
+                g_rt->DrawTextW(hit.dirPath.c_str(), static_cast<UINT32>(hit.dirPath.size()), g_fmtMeta.Get(),
+                                D2D1::RectF(g_colRects[1].left + 6.0f, y, g_colRects[1].right - 6.0f, y + kRowH), g_brush.Get());
+                g_rt->DrawTextW(hit.sizeText.c_str(), static_cast<UINT32>(hit.sizeText.size()), g_fmtMeta.Get(),
+                                D2D1::RectF(g_colRects[2].left + 6.0f, y, g_colRects[2].right - 6.0f, y + kRowH), g_brush.Get());
+                g_rt->DrawTextW(hit.timeText.c_str(), static_cast<UINT32>(hit.timeText.size()), g_fmtMeta.Get(),
+                                D2D1::RectF(g_colRects[3].left + 6.0f, y, g_colRects[3].right - 10.0f, y + kRowH), g_brush.Get());
+            } else {
+                const auto& ch = g_contentHits[i];
+                ID2D1Bitmap* icon = GetExtSmallIcon(ch.name, false);
+                if (icon) {
+                    float iconY = y + (kRowH - 16.0f) * 0.5f;
+                    g_rt->DrawBitmap(icon, D2D1::RectF(12.0f, iconY, 28.0f, iconY + 16.0f),
+                                     1.0f, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR);
+                }
+                g_brush->SetColor(Hex(pal.textPrimary));
+                g_rt->DrawTextW(ch.name.c_str(), static_cast<UINT32>(ch.name.size()), g_fmtBody.Get(),
+                                D2D1::RectF(34.0f, y, g_colRects[0].right - 6.0f, y + kRowH), g_brush.Get());
+                g_brush->SetColor(Hex(pal.accent));
+                std::wstring snipShow = (ch.lineNumber > 0 ? (L"L" + std::to_wstring(ch.lineNumber) + L": ") : L"") + ch.snippet;
+                g_rt->DrawTextW(snipShow.c_str(), static_cast<UINT32>(snipShow.size()), g_fmtMeta.Get(),
+                                D2D1::RectF(g_colRects[1].left + 6.0f, y, g_colRects[1].right - 6.0f, y + kRowH), g_brush.Get());
+                g_brush->SetColor(Hex(pal.textMuted));
+                g_rt->DrawTextW(ch.dirPath.c_str(), static_cast<UINT32>(ch.dirPath.size()), g_fmtMeta.Get(),
+                                D2D1::RectF(g_colRects[2].left + 6.0f, y, g_colRects[2].right - 10.0f, y + kRowH), g_brush.Get());
             }
-
-            // 名称
-            g_brush->SetColor(Hex(pal.textPrimary));
-            g_rt->DrawTextW(hit.name.c_str(), static_cast<UINT32>(hit.name.size()), g_fmtBody.Get(),
-                            D2D1::RectF(34.0f, y, g_colRects[0].right - 6.0f, y + kRowH), g_brush.Get());
-
-            // 路径
-            g_brush->SetColor(Hex(pal.textMuted));
-            g_rt->DrawTextW(hit.dirPath.c_str(), static_cast<UINT32>(hit.dirPath.size()), g_fmtMeta.Get(),
-                            D2D1::RectF(g_colRects[1].left + 6.0f, y, g_colRects[1].right - 6.0f, y + kRowH), g_brush.Get());
-
-            // 大小
-            g_rt->DrawTextW(hit.sizeText.c_str(), static_cast<UINT32>(hit.sizeText.size()), g_fmtMeta.Get(),
-                            D2D1::RectF(g_colRects[2].left + 6.0f, y, g_colRects[2].right - 6.0f, y + kRowH), g_brush.Get());
-
-            // 修改时间
-            g_rt->DrawTextW(hit.timeText.c_str(), static_cast<UINT32>(hit.timeText.size()), g_fmtMeta.Get(),
-                            D2D1::RectF(g_colRects[3].left + 6.0f, y, g_colRects[3].right - 10.0f, y + kRowH), g_brush.Get());
 
             g_brush->SetColor(Hex(pal.rowLine));
             g_rt->DrawLine(D2D1::Point2F(12, y + kRowH - 0.5f), D2D1::Point2F(listRight - 10, y + kRowH - 0.5f),
                            g_brush.Get(), 0.8f);
         }
 
-        // 轻量右侧滚动条指示
-        float contentH = static_cast<float>(g_hits.size()) * kRowH;
+        float contentH = static_cast<float>(rowTotal) * kRowH;
         float viewH = listBottom - listTop;
         if (contentH > viewH && viewH > 20.0f) {
             float thumbH = std::max(24.0f, viewH * (viewH / contentH));
@@ -724,8 +948,8 @@ void PaintWindow(HWND hwnd) {
     }
     g_rt->PopAxisAlignedClip();
 
-    // 6. 右侧快速预览面板（QuickLook）
-    if (g_previewOpen && w > 540.0f) {
+    // 6. 右侧快速预览面板
+    if (g_previewOpen && w > 560.0f) {
         g_brush->SetColor(Hex(pal.previewBg));
         g_rt->FillRectangle(D2D1::RectF(listRight, hdrY, w, listBottom), g_brush.Get());
         g_brush->SetColor(Hex(pal.border));
@@ -737,12 +961,9 @@ void PaintWindow(HWND hwnd) {
         float py = hdrY + 10.0f;
         if (g_previewImage) {
             D2D1_SIZE_F sz = g_previewImage->GetSize();
-            float maxW = kPreviewW - 24.0f;
-            float maxH = 220.0f;
-            float scale = std::min(maxW / std::max(1.0f, sz.width), maxH / std::max(1.0f, sz.height));
-            scale = std::min(scale, 1.0f);
-            float dw = sz.width * scale;
-            float dh = sz.height * scale;
+            float scale = std::min(1.0f, std::min((kPreviewW - 24.0f) / std::max(1.0f, sz.width),
+                                                  220.0f / std::max(1.0f, sz.height)));
+            float dw = sz.width * scale, dh = sz.height * scale;
             float dx = listRight + (kPreviewW - dw) * 0.5f;
             g_rt->DrawBitmap(g_previewImage.Get(), D2D1::RectF(dx, py, dx + dw, py + dh),
                              1.0f, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR);
@@ -762,64 +983,59 @@ void PaintWindow(HWND hwnd) {
     g_brush->SetColor(Hex(pal.border));
     g_rt->DrawLine(D2D1::Point2F(0, listBottom + 0.5f), D2D1::Point2F(w, listBottom + 0.5f), g_brush.Get(), 1.0f);
 
-    fqs::IndexStatus st = g_engine.GetStatus();
-    wchar_t msBuf[32] = {};
-    swprintf_s(msBuf, L"%.1f ms", g_lastSearchMs);
-    std::wstring status = st.statusText + L"   |   匹配 " + std::to_wstring(g_hits.size()) +
-                          L" 条 (" + msBuf + L")   |   Enter 打开 · Ctrl+Enter 定位 · F3 预览";
+    std::wstring status;
+    if (isFileMode) {
+        fqs::IndexStatus st = g_engine.GetStatus();
+        wchar_t msBuf[32] = {};
+        swprintf_s(msBuf, L"%.1f ms", g_lastSearchMs);
+        status = st.statusText + L"  |  匹配 " + std::to_wstring(g_hits.size()) + L" 条 (" + msBuf + L")";
+        status += (g_targetFileDialog && IsWindow(g_targetFileDialog))
+            ? L"  |  Enter 跳转文件对话框 · F3 预览"
+            : L"  |  Enter 打开 · Ctrl+Enter 定位 · F3 预览";
+    } else {
+        wchar_t msBuf[32] = {};
+        swprintf_s(msBuf, L"%.0f ms", g_contentStats.elapsedMs);
+        status = std::wstring(g_contentStats.isSearching ? L"正在扫描文档... " : L"文档内容检索完成 · ") +
+                 L"已扫 " + std::to_wstring(g_contentStats.scannedFiles) +
+                 L" 个 · 命中 " + std::to_wstring(g_contentHits.size()) + L" 个 (" + msBuf + L")";
+    }
     g_brush->SetColor(Hex(pal.textMuted));
     g_rt->DrawTextW(status.c_str(), static_cast<UINT32>(status.size()), g_fmtMeta.Get(),
                     D2D1::RectF(12, listBottom, w - 12, h), g_brush.Get());
 
-    // 外边框
     g_brush->SetColor(Hex(pal.border));
     g_rt->DrawRectangle(D2D1::RectF(0.5f, 0.5f, w - 0.5f, h - 0.5f), g_brush.Get(), 1.0f);
 
-    if (g_rt->EndDraw() == D2DERR_RECREATE_TARGET) {
-        ReleaseWindowD2DResources();
-    }
+    if (g_rt->EndDraw() == D2DERR_RECREATE_TARGET) ReleaseWindowD2DResources();
     EndPaint(hwnd, &ps);
 }
 
-// 搜索框子类化：导航、打开、定位、复制、预览、Esc 关闭
 LRESULT CALLBACK SearchEditProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
     if (msg == WM_KEYDOWN) {
         bool ctrl = (GetKeyState(VK_CONTROL) & 0x8000) != 0;
         bool shift = (GetKeyState(VK_SHIFT) & 0x8000) != 0;
-        if (wParam == VK_ESCAPE) {
-            CloseSearchWindow();
+        if (wParam == VK_ESCAPE) { CloseSearchWindow(); return 0; }
+        size_t cnt = CurrentResultCount();
+        if (wParam == VK_DOWN && cnt > 0) {
+            g_selectedRow = std::min(g_selectedRow + 1, static_cast<int>(cnt) - 1);
+            EnsureRowVisible(g_selectedRow);
+            if (g_previewOpen) UpdatePreviewForSelection();
+            InvalidateRect(g_hwnd, nullptr, FALSE);
             return 0;
         }
-        if (wParam == VK_DOWN) {
-            if (!g_hits.empty()) {
-                g_selectedRow = std::min(g_selectedRow + 1, static_cast<int>(g_hits.size()) - 1);
-                EnsureRowVisible(g_selectedRow);
-                if (g_previewOpen) UpdatePreviewForSelection();
-                InvalidateRect(g_hwnd, nullptr, FALSE);
-            }
-            return 0;
-        }
-        if (wParam == VK_UP) {
-            if (!g_hits.empty()) {
-                g_selectedRow = std::max(0, g_selectedRow - 1);
-                EnsureRowVisible(g_selectedRow);
-                if (g_previewOpen) UpdatePreviewForSelection();
-                InvalidateRect(g_hwnd, nullptr, FALSE);
-            }
-            return 0;
-        }
-        if (wParam == VK_NEXT || wParam == VK_PRIOR) {
-            if (!g_hits.empty()) {
-                int step = (wParam == VK_NEXT) ? 10 : -10;
-                g_selectedRow = std::max(0, std::min(static_cast<int>(g_hits.size()) - 1, g_selectedRow + step));
-                EnsureRowVisible(g_selectedRow);
-                if (g_previewOpen) UpdatePreviewForSelection();
-                InvalidateRect(g_hwnd, nullptr, FALSE);
-            }
+        if (wParam == VK_UP && cnt > 0) {
+            g_selectedRow = std::max(0, g_selectedRow - 1);
+            EnsureRowVisible(g_selectedRow);
+            if (g_previewOpen) UpdatePreviewForSelection();
+            InvalidateRect(g_hwnd, nullptr, FALSE);
             return 0;
         }
         if (wParam == VK_RETURN) {
-            OpenSelectedItem(ctrl, false);
+            if (g_mode == SearchMode::DocContent && g_contentHits.empty()) {
+                RunSearchNow();
+            } else {
+                OpenSelectedItem(ctrl, false);
+            }
             return 0;
         }
         if (wParam == VK_F3) {
@@ -829,13 +1045,23 @@ LRESULT CALLBACK SearchEditProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
             return 0;
         }
         if (ctrl && shift && wParam == 'C') {
-            if (g_selectedRow >= 0 && g_selectedRow < static_cast<int>(g_hits.size())) {
-                CopyTextToClipboard(g_hits[g_selectedRow].fullPath);
-            }
+            std::wstring full, dir; bool isDir = false;
+            if (GetSelectedItemPaths(full, dir, isDir)) CopyTextToClipboard(full);
             return 0;
         }
     }
     return CallWindowProcW(g_origEditProc, hwnd, msg, wParam, lParam);
+}
+
+LRESULT CALLBACK IdleWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
+    if (msg == WM_TIMER && wParam == kTimerIdleTrim) {
+        KillTimer(hwnd, kTimerIdleTrim);
+        if (!g_hwnd) {
+            SetProcessWorkingSetSize(GetCurrentProcess(), static_cast<SIZE_T>(-1), static_cast<SIZE_T>(-1));
+        }
+        return 0;
+    }
+    return DefWindowProcW(hwnd, msg, wParam, lParam);
 }
 
 LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
@@ -854,10 +1080,8 @@ LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) 
         RECT wr = {};
         GetWindowRect(hwnd, &wr);
         int b = static_cast<int>(std::round(DipToPx(6.0f)));
-        bool left = pt.x < wr.left + b;
-        bool right = pt.x >= wr.right - b;
-        bool top = pt.y < wr.top + b;
-        bool bottom = pt.y >= wr.bottom - b;
+        bool left = pt.x < wr.left + b, right = pt.x >= wr.right - b;
+        bool top = pt.y < wr.top + b, bottom = pt.y >= wr.bottom - b;
         if (top && left) return HTTOPLEFT;
         if (top && right) return HTTOPRIGHT;
         if (bottom && left) return HTBOTTOMLEFT;
@@ -871,6 +1095,8 @@ LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) 
         float xDip = PxToDip(static_cast<float>(pt.x));
         float yDip = PxToDip(static_cast<float>(pt.y));
         if (yDip >= 0.0f && yDip <= kTitleH &&
+            !PtInRectF(xDip, yDip, g_rcModeFile) &&
+            !PtInRectF(xDip, yDip, g_rcModeDoc) &&
             !PtInRectF(xDip, yDip, g_rcCloseBtn) &&
             !PtInRectF(xDip, yDip, g_rcRebuildBtn) &&
             !PtInRectF(xDip, yDip, g_rcPreviewToggle)) {
@@ -896,12 +1122,21 @@ LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) 
     case WM_TIMER:
         if (wParam == kTimerSearchDebounce) {
             KillTimer(hwnd, kTimerSearchDebounce);
-            RunSearchNow();
+            if (g_mode == SearchMode::FileName) RunSearchNow();
             return 0;
         }
         break;
+    case kMsgDeferredSearch:
+        if (g_mode == SearchMode::FileName) RunSearchNow();
+        return 0;
     case kMsgIndexUpdated:
-        RunSearchNow();
+        if (g_mode == SearchMode::FileName) RunSearchNow();
+        return 0;
+    case kMsgContentUpdated:
+        g_contentEngine.GetSnapshot(g_contentHits, g_contentStats);
+        if (g_selectedRow < 0 && !g_contentHits.empty()) g_selectedRow = 0;
+        if (g_previewOpen) UpdatePreviewForSelection();
+        InvalidateRect(hwnd, nullptr, FALSE);
         return 0;
     case SONIC_PLUGIN_MSG_APPEARANCE_CHANGED:
         g_isDark = (wParam != 0);
@@ -924,7 +1159,9 @@ LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) 
             std::wstring txt(len, L'\0');
             if (len > 0) GetWindowTextW(g_editHwnd, &txt[0], len + 1);
             g_queryText = std::move(txt);
-            SetTimer(hwnd, kTimerSearchDebounce, 35, nullptr);
+            if (g_mode == SearchMode::FileName) {
+                SetTimer(hwnd, kTimerSearchDebounce, 35, nullptr);
+            }
             return 0;
         }
         break;
@@ -935,29 +1172,31 @@ LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) 
         GetClientRect(hwnd, &rc);
         float wDip = PxToDip(static_cast<float>(rc.right - rc.left));
         float hDip = PxToDip(static_cast<float>(rc.bottom - rc.top));
-        float listRight = (g_previewOpen && wDip > 540.0f) ? (wDip - kPreviewW) : wDip;
+        float listRight = (g_previewOpen && wDip > 560.0f) ? (wDip - kPreviewW) : wDip;
 
         bool nc = PtInRectF(xDip, yDip, g_rcCloseBtn);
         bool nr = PtInRectF(xDip, yDip, g_rcRebuildBtn);
         bool np = PtInRectF(xDip, yDip, g_rcPreviewToggle);
         bool nx = PtInRectF(xDip, yDip, g_rcRegexBtn);
+        bool nb = PtInRectF(xDip, yDip, g_rcBrowseDirBtn);
+        bool nrc = PtInRectF(xDip, yDip, g_rcRunContentBtn);
         int nt = -1;
-        for (int i = 0; i < 8; ++i) {
-            if (PtInRectF(xDip, yDip, g_tabRects[i])) { nt = i; break; }
+        if (g_mode == SearchMode::FileName) {
+            for (int i = 0; i < 8; ++i) {
+                if (PtInRectF(xDip, yDip, g_tabRects[i])) { nt = i; break; }
+            }
         }
         int nh = -1;
         if (xDip < listRight && yDip >= ListTopDip() && yDip < hDip - kStatusBarH) {
             int row = static_cast<int>((yDip - ListTopDip() + g_scrollY) / kRowH);
-            if (row >= 0 && row < static_cast<int>(g_hits.size())) nh = row;
+            if (row >= 0 && row < static_cast<int>(CurrentResultCount())) nh = row;
         }
         if (nc != g_hoverClose || nr != g_hoverRebuild || np != g_hoverPreviewBtn ||
-            nx != g_hoverRegex || nt != g_hoverTab || nh != g_hoverRow) {
-            g_hoverClose = nc;
-            g_hoverRebuild = nr;
-            g_hoverPreviewBtn = np;
-            g_hoverRegex = nx;
-            g_hoverTab = nt;
-            g_hoverRow = nh;
+            nx != g_hoverRegex || nb != g_hoverBrowseDir || nrc != g_hoverRunContent ||
+            nt != g_hoverTab || nh != g_hoverRow) {
+            g_hoverClose = nc; g_hoverRebuild = nr; g_hoverPreviewBtn = np;
+            g_hoverRegex = nx; g_hoverBrowseDir = nb; g_hoverRunContent = nrc;
+            g_hoverTab = nt; g_hoverRow = nh;
             InvalidateRect(hwnd, nullptr, FALSE);
         }
         return 0;
@@ -969,13 +1208,32 @@ LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) 
         GetClientRect(hwnd, &rc);
         float wDip = PxToDip(static_cast<float>(rc.right - rc.left));
         float hDip = PxToDip(static_cast<float>(rc.bottom - rc.top));
-        float listRight = (g_previewOpen && wDip > 540.0f) ? (wDip - kPreviewW) : wDip;
+        float listRight = (g_previewOpen && wDip > 560.0f) ? (wDip - kPreviewW) : wDip;
 
-        if (PtInRectF(xDip, yDip, g_rcCloseBtn)) {
-            CloseSearchWindow();
+        if (PtInRectF(xDip, yDip, g_rcCloseBtn)) { CloseSearchWindow(); return 0; }
+        if (PtInRectF(xDip, yDip, g_rcModeFile) && g_mode != SearchMode::FileName) {
+            g_contentEngine.Stop();
+            g_mode = SearchMode::FileName;
+            if (g_editHwnd) {
+                SendMessageW(g_editHwnd, EM_SETCUEBANNER, TRUE,
+                             reinterpret_cast<LPARAM>(L"输入关键词搜索（空格多词 / 拼音首字母 / * ? 通配符 / 目录 # 文件名）..."));
+            }
+            RunSearchNow();
             return 0;
         }
-        if (PtInRectF(xDip, yDip, g_rcRebuildBtn)) {
+        if (PtInRectF(xDip, yDip, g_rcModeDoc) && g_mode != SearchMode::DocContent) {
+            g_mode = SearchMode::DocContent;
+            EnsureDefaultContentDir();
+            g_scrollY = 0.0f;
+            g_selectedRow = g_contentHits.empty() ? -1 : 0;
+            if (g_editHwnd) {
+                SendMessageW(g_editHwnd, EM_SETCUEBANNER, TRUE,
+                             reinterpret_cast<LPARAM>(L"输入要搜索的文档正文内容，按 Enter 或点「开始搜索」..."));
+            }
+            InvalidateRect(hwnd, nullptr, FALSE);
+            return 0;
+        }
+        if (g_mode == SearchMode::FileName && PtInRectF(xDip, yDip, g_rcRebuildBtn)) {
             g_engine.RebuildAsync();
             InvalidateRect(hwnd, nullptr, FALSE);
             return 0;
@@ -988,31 +1246,47 @@ LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) 
         }
         if (PtInRectF(xDip, yDip, g_rcRegexBtn)) {
             g_useRegex = !g_useRegex;
-            RunSearchNow();
+            if (g_mode == SearchMode::FileName) RunSearchNow();
+            else InvalidateRect(hwnd, nullptr, FALSE);
             return 0;
         }
-        for (int i = 0; i < 8; ++i) {
-            if (PtInRectF(xDip, yDip, g_tabRects[i])) {
-                g_filterMode = static_cast<fqs::FilterMode>(i);
+        if (g_mode == SearchMode::DocContent) {
+            if (PtInRectF(xDip, yDip, g_rcBrowseDirBtn)) {
+                std::wstring picked;
+                if (BrowseFolderDialog(hwnd, picked)) {
+                    g_contentRootDir = std::move(picked);
+                    InvalidateRect(hwnd, nullptr, FALSE);
+                }
+                return 0;
+            }
+            if (PtInRectF(xDip, yDip, g_rcRunContentBtn)) {
                 RunSearchNow();
                 return 0;
             }
-        }
-        for (int c = 0; c < 4; ++c) {
-            if (PtInRectF(xDip, yDip, g_colRects[c])) {
-                auto col = static_cast<fqs::SortColumn>(c);
-                if (g_hasManualSort && g_sortCol == col) g_sortAsc = !g_sortAsc;
-                else { g_sortCol = col; g_sortAsc = true; g_hasManualSort = true; }
-                ApplyManualSort();
-                InvalidateRect(hwnd, nullptr, FALSE);
-                return 0;
+        } else {
+            for (int i = 0; i < 8; ++i) {
+                if (PtInRectF(xDip, yDip, g_tabRects[i])) {
+                    g_filterMode = static_cast<fqs::FilterMode>(i);
+                    RunSearchNow();
+                    return 0;
+                }
+            }
+            for (int c = 0; c < 4; ++c) {
+                if (PtInRectF(xDip, yDip, g_colRects[c])) {
+                    auto col = static_cast<fqs::SortColumn>(c);
+                    if (g_hasManualSort && g_sortCol == col) g_sortAsc = !g_sortAsc;
+                    else { g_sortCol = col; g_sortAsc = true; g_hasManualSort = true; }
+                    ApplyManualSort();
+                    InvalidateRect(hwnd, nullptr, FALSE);
+                    return 0;
+                }
             }
         }
         if (xDip < listRight && yDip >= ListTopDip() && yDip < hDip - kStatusBarH) {
             int row = static_cast<int>((yDip - ListTopDip() + g_scrollY) / kRowH);
-            if (row >= 0 && row < static_cast<int>(g_hits.size())) {
+            if (row >= 0 && row < static_cast<int>(CurrentResultCount())) {
                 g_selectedRow = row;
-                SetFocus(hwnd); // 允许在列表焦点下直接按 Space 预览 / Ctrl+C 复制文件
+                SetFocus(hwnd);
                 if (g_previewOpen) UpdatePreviewForSelection();
                 InvalidateRect(hwnd, nullptr, FALSE);
             }
@@ -1026,10 +1300,10 @@ LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) 
         GetClientRect(hwnd, &rc);
         float wDip = PxToDip(static_cast<float>(rc.right - rc.left));
         float hDip = PxToDip(static_cast<float>(rc.bottom - rc.top));
-        float listRight = (g_previewOpen && wDip > 540.0f) ? (wDip - kPreviewW) : wDip;
+        float listRight = (g_previewOpen && wDip > 560.0f) ? (wDip - kPreviewW) : wDip;
         if (xDip < listRight && yDip >= ListTopDip() && yDip < hDip - kStatusBarH) {
             int row = static_cast<int>((yDip - ListTopDip() + g_scrollY) / kRowH);
-            if (row >= 0 && row < static_cast<int>(g_hits.size())) {
+            if (row >= 0 && row < static_cast<int>(CurrentResultCount())) {
                 g_selectedRow = row;
                 OpenSelectedItem(false, false);
             }
@@ -1043,22 +1317,24 @@ LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) 
         GetClientRect(hwnd, &rc);
         float wDip = PxToDip(static_cast<float>(rc.right - rc.left));
         float hDip = PxToDip(static_cast<float>(rc.bottom - rc.top));
-        float listRight = (g_previewOpen && wDip > 540.0f) ? (wDip - kPreviewW) : wDip;
+        float listRight = (g_previewOpen && wDip > 560.0f) ? (wDip - kPreviewW) : wDip;
         if (xDip >= listRight || yDip < ListTopDip() || yDip >= hDip - kStatusBarH) return 0;
 
         int row = static_cast<int>((yDip - ListTopDip() + g_scrollY) / kRowH);
-        if (row < 0 || row >= static_cast<int>(g_hits.size())) return 0;
+        if (row < 0 || row >= static_cast<int>(CurrentResultCount())) return 0;
         g_selectedRow = row;
         InvalidateRect(hwnd, nullptr, FALSE);
 
-        // 拷贝路径快照，避免菜单模态期间索引刷新导致引用失效
-        std::wstring fullPath = g_hits[row].fullPath;
-        bool isDir = g_hits[row].isDir;
-        bool isProg = (!isDir && g_hits[row].category == fqs::FileCategory::Program);
+        std::wstring fullPath, dirPath;
+        bool isDir = false;
+        if (!GetSelectedItemPaths(fullPath, dirPath, isDir)) return 0;
 
         HMENU hMenu = CreatePopupMenu();
-        AppendMenuW(hMenu, MF_STRING, 1, L"打开 (Enter)");
-        if (isProg) AppendMenuW(hMenu, MF_STRING, 2, L"以管理员身份运行");
+        if (g_targetFileDialog && IsWindow(g_targetFileDialog)) {
+            AppendMenuW(hMenu, MF_STRING, 9, L"⚡ 跳转到文件对话框 (Enter)");
+            AppendMenuW(hMenu, MF_SEPARATOR, 0, nullptr);
+        }
+        AppendMenuW(hMenu, MF_STRING, 1, L"打开");
         AppendMenuW(hMenu, MF_STRING, 3, L"打开所在文件夹 (Ctrl+Enter)");
         AppendMenuW(hMenu, MF_STRING, 4, g_previewOpen ? L"关闭快速预览 (Space)" : L"快速预览 (Space)");
         AppendMenuW(hMenu, MF_SEPARATOR, 0, nullptr);
@@ -1073,19 +1349,15 @@ LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) 
         UINT cmd = TrackPopupMenu(hMenu, TPM_RETURNCMD, pt.x, pt.y, 0, hwnd, nullptr);
         DestroyMenu(hMenu);
 
-        if (cmd == 1) OpenSelectedItem(false, false);
-        else if (cmd == 2) OpenSelectedItem(false, true);
-        else if (cmd == 3) OpenSelectedItem(true, false);
+        if (cmd == 9) JumpToTargetFileDialog(fullPath);
+        else if (cmd == 1) {
+            ShellExecuteW(nullptr, L"open", fullPath.c_str(), nullptr, isDir ? nullptr : dirPath.c_str(), SW_SHOWNORMAL);
+        } else if (cmd == 3) OpenSelectedItem(true, false);
         else if (cmd == 4) { g_previewOpen = !g_previewOpen; UpdatePreviewForSelection(); InvalidateRect(hwnd, nullptr, FALSE); }
         else if (cmd == 5) CopyFileToClipboard(fullPath);
         else if (cmd == 6) CopyTextToClipboard(fullPath);
-        else if (cmd == 7) {
-            if (DeleteToRecycleBin(fullPath)) {
-                g_engine.RebuildAsync();
-            }
-        } else if (cmd == 8) {
-            ShowFileProperties(fullPath);
-        }
+        else if (cmd == 7) { if (DeleteToRecycleBin(fullPath)) g_engine.RebuildAsync(); }
+        else if (cmd == 8) ShowFileProperties(fullPath);
         return 0;
     }
     case WM_KEYDOWN: {
@@ -1099,23 +1371,27 @@ LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) 
             return 0;
         }
         if (wParam == VK_RETURN) { OpenSelectedItem(ctrl, false); return 0; }
-        if (wParam == VK_DOWN && !g_hits.empty()) {
-            g_selectedRow = std::min(g_selectedRow + 1, static_cast<int>(g_hits.size()) - 1);
+        size_t cnt = CurrentResultCount();
+        if (wParam == VK_DOWN && cnt > 0) {
+            g_selectedRow = std::min(g_selectedRow + 1, static_cast<int>(cnt) - 1);
             EnsureRowVisible(g_selectedRow);
             if (g_previewOpen) UpdatePreviewForSelection();
             InvalidateRect(hwnd, nullptr, FALSE);
             return 0;
         }
-        if (wParam == VK_UP && !g_hits.empty()) {
+        if (wParam == VK_UP && cnt > 0) {
             g_selectedRow = std::max(0, g_selectedRow - 1);
             EnsureRowVisible(g_selectedRow);
             if (g_previewOpen) UpdatePreviewForSelection();
             InvalidateRect(hwnd, nullptr, FALSE);
             return 0;
         }
-        if (ctrl && wParam == 'C' && g_selectedRow >= 0 && g_selectedRow < static_cast<int>(g_hits.size())) {
-            if (shift) CopyTextToClipboard(g_hits[g_selectedRow].fullPath);
-            else CopyFileToClipboard(g_hits[g_selectedRow].fullPath);
+        if (ctrl && wParam == 'C') {
+            std::wstring full, dir; bool isDir = false;
+            if (GetSelectedItemPaths(full, dir, isDir)) {
+                if (shift) CopyTextToClipboard(full);
+                else CopyFileToClipboard(full);
+            }
             return 0;
         }
         if (ctrl && wParam == 'F' && g_editHwnd) {
@@ -1132,7 +1408,7 @@ LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) 
         GetClientRect(hwnd, &rc);
         float hDip = PxToDip(static_cast<float>(rc.bottom - rc.top));
         float viewH = std::max(1.0f, hDip - ListTopDip() - kStatusBarH);
-        float maxScroll = std::max(0.0f, static_cast<float>(g_hits.size()) * kRowH - viewH);
+        float maxScroll = std::max(0.0f, static_cast<float>(CurrentResultCount()) * kRowH - viewH);
         if (g_scrollY < 0.0f) g_scrollY = 0.0f;
         if (g_scrollY > maxScroll) g_scrollY = maxScroll;
         InvalidateRect(hwnd, nullptr, FALSE);
@@ -1186,6 +1462,12 @@ void ShowOrToggleWindow(HWND hostHwnd) {
         return;
     }
 
+    if (g_idleHwnd) KillTimer(g_idleHwnd, kTimerIdleTrim);
+
+    // 自动识别呼出前的前台窗口是否为系统“打开/另存为”文件对话框，开启快跳模式
+    HWND fg = GetForegroundWindow();
+    g_targetFileDialog = IsSystemFileDialog(fg) ? fg : nullptr;
+
     POINT pt = {};
     GetCursorPos(&pt);
     HMONITOR hMon = MonitorFromPoint(pt, MONITOR_DEFAULTTONEAREST);
@@ -1214,7 +1496,6 @@ void ShowOrToggleWindow(HWND hostHwnd) {
     RegisterClassExW(&wc);
 
     SyncAppearanceFromHost();
-    // 独立无 owner 窗口（绝不把主进程 HWND 设为 owner，避免跨进程 AttachThreadInput 牵连主程序）
     g_hwnd = CreateWindowExW(
         WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_LAYERED,
         kWndClass, L"文件快搜",
@@ -1224,7 +1505,6 @@ void ShowOrToggleWindow(HWND hostHwnd) {
     if (!g_hwnd) return;
     SetLayeredWindowAttributes(g_hwnd, 0, g_alpha, LWA_ALPHA);
 
-    // 再次用窗口自身 DPI 校准（多屏不同缩放场景）
     if (HMODULE hUser32 = GetModuleHandleW(L"user32.dll")) {
         using GetDpiForWindowFn = UINT(WINAPI*)(HWND);
         auto fn = reinterpret_cast<GetDpiForWindowFn>(GetProcAddress(hUser32, "GetDpiForWindow"));
@@ -1256,17 +1536,21 @@ void ShowOrToggleWindow(HWND hostHwnd) {
                              CLEARTYPE_QUALITY, DEFAULT_PITCH | FF_SWISS, L"Microsoft YaHei UI");
     SendMessageW(g_editHwnd, WM_SETFONT, reinterpret_cast<WPARAM>(g_editFont), TRUE);
     SendMessageW(g_editHwnd, EM_SETCUEBANNER, TRUE,
-                 reinterpret_cast<LPARAM>(L"输入关键词搜索（空格多词 / * ? 通配符 / 目录 # 文件名）..."));
+                 reinterpret_cast<LPARAM>(g_mode == SearchMode::FileName
+                     ? L"输入关键词搜索（空格多词 / 拼音首字母 / * ? 通配符 / 目录 # 文件名）..."
+                     : L"输入要搜索的文档正文内容，按 Enter 或点「开始搜索」..."));
     LayoutSearchEdit(g_hwnd);
 
     if (g_host.SetPopupActive) g_host.SetPopupActive(TRUE);
+    // 先立即显示并画出首帧框架，下一帧异步执行搜索（规则第 13 条：秒开零阻塞）
     ShowWindow(g_hwnd, SW_SHOW);
     SetForegroundWindow(g_hwnd);
     if (g_editHwnd) {
         SetFocus(g_editHwnd);
         SendMessageW(g_editHwnd, EM_SETSEL, 0, -1);
     }
-    RunSearchNow();
+    UpdateWindow(g_hwnd);
+    PostMessageW(g_hwnd, kMsgDeferredSearch, 0, 0);
 }
 
 // ==================== 插件 ABI 入口 ====================
@@ -1275,19 +1559,35 @@ BOOL WINAPI PluginOnLoad(const SonicHostAPI* host) {
     if (!host || host->apiVersion != SONIC_PLUGIN_API_VERSION) return FALSE;
     g_host = *host;
     EnsureWic();
+
+    WNDCLASSEXW iwc = {};
+    iwc.cbSize = sizeof(iwc);
+    iwc.lpfnWndProc = IdleWndProc;
+    iwc.hInstance = g_hInst;
+    iwc.lpszClassName = kIdleWndClass;
+    RegisterClassExW(&iwc);
+    g_idleHwnd = CreateWindowExW(0, kIdleWndClass, L"", 0, 0, 0, 0, 0, HWND_MESSAGE, nullptr, g_hInst, nullptr);
+
     std::wstring snapPath = GetSnapshotFilePath();
     g_engine.Start(snapPath, []() {
         HWND h = g_hwnd;
-        if (h && IsWindow(h)) {
-            PostMessageW(h, kMsgIndexUpdated, 0, 0);
-        }
+        if (h && IsWindow(h)) PostMessageW(h, kMsgIndexUpdated, 0, 0);
     });
     return TRUE;
 }
 
 void WINAPI PluginOnUnload() {
     CloseSearchWindow();
+    g_contentEngine.Stop();
     g_engine.Stop();
+    if (g_idleHwnd) {
+        DestroyWindow(g_idleHwnd);
+        g_idleHwnd = nullptr;
+    }
+    for (auto& kv : g_extHIconCache) {
+        if (kv.second) DestroyIcon(kv.second);
+    }
+    g_extHIconCache.clear();
     g_fmtTitle.Reset();
     g_fmtBody.Reset();
     g_fmtMeta.Reset();
@@ -1297,22 +1597,18 @@ void WINAPI PluginOnUnload() {
     g_d2dFactory.Reset();
     g_wicFactory.Reset();
     UnregisterClassW(kWndClass, g_hInst);
+    UnregisterClassW(kIdleWndClass, g_hInst);
 }
 
-void WINAPI PluginOnClick(HWND hostHwnd, RECT) {
-    ShowOrToggleWindow(hostHwnd);
-}
-
-void WINAPI PluginOnToggle(HWND hostHwnd) {
-    ShowOrToggleWindow(hostHwnd);
-}
+void WINAPI PluginOnClick(HWND hostHwnd, RECT) { ShowOrToggleWindow(hostHwnd); }
+void WINAPI PluginOnToggle(HWND hostHwnd) { ShowOrToggleWindow(hostHwnd); }
 
 const SonicPluginAPI g_api = {
     SONIC_PLUGIN_API_VERSION,
     L"file_quick_search",
     L"文件快搜",
-    L"极速全盘文件搜索（NTFS MFT / 目录缓存 / 多词通配符正则 / 路径过滤 / 快速预览）",
-    L"1.0.0",
+    L"全盘文件快搜 + 文档正文内容检索 + 文件对话框快跳 + 快速预览",
+    L"1.2.0",
     &PluginOnLoad,
     &PluginOnUnload,
     &PluginOnClick,
