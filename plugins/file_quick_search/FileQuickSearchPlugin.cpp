@@ -1357,6 +1357,10 @@ LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) 
                 WriteFile(hPref, line, static_cast<DWORD>(strlen(line)), &w, nullptr);
                 CloseHandle(hPref);
             }
+            if (g_useAdminMft) {
+                g_adminMftTriggeredThisSession = true;
+                PostMessageW(hwnd, WM_APP + 219, 0, 0);
+            }
             InvalidateRect(hwnd, nullptr, FALSE);
             return 0;
         }
