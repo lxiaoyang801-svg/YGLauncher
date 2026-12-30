@@ -6,6 +6,7 @@
 #include <algorithm>
 #include <chrono>
 #include <cwctype>
+#include <deque>
 #include <regex>
 #include <sstream>
 #include <unordered_map>
@@ -16,7 +17,7 @@ namespace {
 
 constexpr uint32_t kSnapshotMagic = 0x53514659; // "YFQS"
 constexpr uint32_t kSnapshotVersion = 1;
-constexpr size_t kMaxWalkEntriesPerDrive = 350000;
+constexpr size_t kMaxWalkEntriesPerDrive = 600000;
 
 inline wchar_t FastLowerW(wchar_t c) {
     if (c >= L'A' && c <= L'Z') return static_cast<wchar_t>(c + (L'a' - L'A'));
@@ -968,15 +969,22 @@ void FileIndexEngine::IndexVolumeWalk(wchar_t driveLetter, IndexData& outData) {
     root.push_back(driveLetter);
     root += L":\\";
 
-    std::vector<std::wstring> stack;
-    stack.reserve(2048);
-    stack.push_back(root);
+    // 双队列广度优先：常规/用户目录优先，Windows/ProgramData/AppData 延后扫描，防止系统目录吃光单盘配额漏扫个人目录
+    std::deque<std::wstring> normalQ;
+    std::deque<std::wstring> lowPrioQ;
+    normalQ.push_back(root);
 
     size_t addedForDrive = 0;
 
-    while (!stack.empty() && !m_stopFlag.load() && addedForDrive < kMaxWalkEntriesPerDrive) {
-        std::wstring curDir = std::move(stack.back());
-        stack.pop_back();
+    while ((!normalQ.empty() || !lowPrioQ.empty()) && !m_stopFlag.load() && addedForDrive < kMaxWalkEntriesPerDrive) {
+        std::wstring curDir;
+        if (!normalQ.empty()) {
+            curDir = std::move(normalQ.front());
+            normalQ.pop_front();
+        } else {
+            curDir = std::move(lowPrioQ.front());
+            lowPrioQ.pop_front();
+        }
 
         std::wstring pattern = curDir;
         if (!pattern.empty() && pattern.back() != L'\\') pattern.push_back(L'\\');
@@ -1019,11 +1027,15 @@ void FileIndexEngine::IndexVolumeWalk(wchar_t driveLetter, IndexData& outData) {
                 ++addedForDrive;
             }
 
-            if (isDir && !isReparse && stack.size() < 65536) {
+            if (isDir && !isReparse && (normalQ.size() + lowPrioQ.size()) < 98304) {
                 std::wstring sub = curDir;
                 if (!sub.empty() && sub.back() != L'\\') sub.push_back(L'\\');
                 sub += name;
-                stack.push_back(std::move(sub));
+                if (IsSystemNoiseDir(sub)) {
+                    lowPrioQ.push_back(std::move(sub));
+                } else {
+                    normalQ.push_back(std::move(sub));
+                }
             }
         } while (FindNextFileW(hFind, &fd) && addedForDrive < kMaxWalkEntriesPerDrive);
 
@@ -1212,6 +1224,20 @@ void FileIndexEngine::Search(const std::wstring& rawQuery,
     std::vector<std::wstring> dirTokens = splitTokens(dirPart);
     std::vector<std::wstring> nameTokens = useRegex ? std::vector<std::wstring>{} : splitTokens(namePart);
 
+    // 对齐 Everything 习惯：非正则模式下，含 ':' 或 '\' 的词（如 d:、c:\users）自动识别为路径过滤词，无需记 '#' 语法
+    if (!useRegex && !nameTokens.empty()) {
+        std::vector<std::wstring> filteredName;
+        filteredName.reserve(nameTokens.size());
+        for (auto& tk : nameTokens) {
+            if (tk.find(L':') != std::wstring::npos || tk.find(L'\\') != std::wstring::npos) {
+                dirTokens.push_back(std::move(tk));
+            } else {
+                filteredName.push_back(std::move(tk));
+            }
+        }
+        nameTokens = std::move(filteredName);
+    }
+
     std::wregex regexObj;
     bool regexValid = false;
     if (useRegex && !q.empty()) {
@@ -1330,6 +1356,20 @@ void FileIndexEngine::Search(const std::wstring& rawQuery,
         return;
     }
 
+    // 预计算目录是否为系统噪声目录（O(dirs) 一次，搜索循环 O(1) 查表，确保 D/E 盘与个人目录不被 C:\Windows 淹没）
+    std::vector<uint8_t> dirIsNoise(m_data.dirs.size(), 0);
+    for (size_t di = 0; di < m_data.dirs.size(); ++di) {
+        if (IsSystemNoiseDir(m_data.dirs[di])) dirIsNoise[di] = 1;
+    }
+
+    // 全盘扫描收集轻量候选（仅 8 字节 POD，0 字符串堆分配），绝不因 C 盘先满 1500 条而提前截断漏掉 D/E 盘
+    struct ScoredCand {
+        uint32_t idx;
+        int score;
+    };
+    std::vector<ScoredCand> cands;
+    cands.reserve(2048);
+
     for (size_t i = 0; i < total; ++i) {
         if ((i & 4095u) == 0 && latestGen.load(std::memory_order_relaxed) != generation) {
             return; // 已被更新的按键输入取消
@@ -1390,15 +1430,35 @@ void FileIndexEngine::Search(const std::wstring& rawQuery,
             if (!matchedAll) continue;
         }
 
+        bool noise = (e.dirIdx < dirIsNoise.size() && dirIsNoise[e.dirIdx] != 0);
+        int finalScore = score + (isDir ? 5 : 0) + (noise ? -25 : 35);
+        cands.push_back({ static_cast<uint32_t>(i), finalScore });
+    }
+
+    // 仅对 Top effectiveMax 构造 SearchHit（叠加高频打开加分后再精排）
+    size_t keepN = std::min<size_t>(cands.size(), effectiveMax);
+    if (cands.size() > keepN) {
+        std::nth_element(cands.begin(), cands.begin() + keepN, cands.end(),
+                         [&](const ScoredCand& a, const ScoredCand& b) {
+                             if (a.score != b.score) return a.score > b.score;
+                             return m_data.entries[a.idx].nameLen < m_data.entries[b.idx].nameLen;
+                         });
+        cands.resize(keepN);
+    }
+
+    outHits.reserve(cands.size());
+    for (const auto& c : cands) {
+        const Entry& e = m_data.entries[c.idx];
+        const wchar_t* nameRaw = m_data.namePool.data() + e.nameOffset;
         SearchHit hit;
-        hit.entryIdx = static_cast<uint32_t>(i);
-        hit.name.assign(nameRaw, nameLen);
+        hit.entryIdx = c.idx;
+        hit.name.assign(nameRaw, e.nameLen);
         hit.dirPath = (e.dirIdx < m_data.dirs.size()) ? m_data.dirs[e.dirIdx] : L"";
         hit.fullPath = hit.dirPath;
         if (!hit.fullPath.empty() && hit.fullPath.back() != L'\\') hit.fullPath.push_back(L'\\');
         hit.fullPath += hit.name;
-        hit.isDir = isDir;
-        hit.category = cat;
+        hit.isDir = e.IsDir();
+        hit.category = e.Category();
         int runBonus = 0;
         if (!runSnap.empty()) {
             auto rit = runSnap.find(ToLowerFast(hit.fullPath));
@@ -1406,10 +1466,8 @@ void FileIndexEngine::Search(const std::wstring& rawQuery,
                 runBonus = static_cast<int>(std::min<uint32_t>(rit->second.count * 25u, 250u));
             }
         }
-        hit.score = score + (isDir ? 5 : 0) + runBonus;
+        hit.score = c.score + runBonus;
         outHits.push_back(std::move(hit));
-
-        if (outHits.size() >= effectiveMax) break;
     }
 
     if (!q.empty() && outHits.size() > 1) {
