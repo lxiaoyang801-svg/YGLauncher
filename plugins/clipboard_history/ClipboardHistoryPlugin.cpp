@@ -150,6 +150,12 @@ D2D1_RECT_F g_rcClearBtn = {};
 D2D1_RECT_F g_rcCloseBtn = {};
 D2D1_RECT_F g_rcMergeBtn = {};
 D2D1_RECT_F g_rcCancelMergeBtn = {};
+D2D1_RECT_F g_rcScrollTrack = {};
+D2D1_RECT_F g_rcScrollThumb = {};
+bool g_draggingScroll = false;
+bool g_hoverScroll = false;
+float g_scrollDragStartY = 0.0f;
+float g_scrollDragStartOffset = 0.0f;
 
 ComPtr<IWICImagingFactory> g_wicFactory;
 ComPtr<ID2D1Factory> g_d2dFactory;
@@ -924,6 +930,10 @@ void ReleasePopupResources() {
     g_hoverClose = false;
     g_hoverRow = -1;
     g_hoverTab = -1;
+    g_draggingScroll = false;
+    g_hoverScroll = false;
+    g_rcScrollTrack = {};
+    g_rcScrollThumb = {};
 }
 
 void HidePopup() {
@@ -1207,6 +1217,28 @@ void PaintPopup(HWND hwnd) {
             g_rt->DrawLine(D2D1::Point2F(14, y + kRowH - 0.5f), D2D1::Point2F(w - 14, y + kRowH - 0.5f),
                            g_brush.Get(), 0.8f);
         }
+
+        // 右侧自绘滚动条（支持悬停高亮、按住拖动与点击轨道跳转）
+        float contentH = static_cast<float>(g_filteredIndices.size()) * kRowH;
+        float viewH = listBottom - kListTop;
+        if (contentH > viewH && viewH > 20.0f) {
+            float thumbH = std::max(28.0f, viewH * (viewH / contentH));
+            float maxScroll = contentH - viewH;
+            if (g_scrollY > maxScroll) g_scrollY = maxScroll;
+            float thumbY = kListTop + (viewH - thumbH) * (g_scrollY / std::max(1.0f, maxScroll));
+            g_rcScrollTrack = D2D1::RectF(w - 13.0f, kListTop, w - 2.0f, listBottom);
+            g_rcScrollThumb = D2D1::RectF(w - 11.0f, thumbY, w - 3.0f, thumbY + thumbH);
+            bool activeSb = g_draggingScroll || g_hoverScroll;
+            g_brush->SetColor(Hex(activeSb ? pal.accent : pal.textMuted, activeSb ? 0.85f : 0.45f));
+            float drawL = activeSb ? (w - 10.5f) : (w - 9.0f);
+            float drawR = activeSb ? (w - 3.0f)  : (w - 3.5f);
+            float r = (drawR - drawL) * 0.5f;
+            g_rt->FillRoundedRectangle(D2D1::RoundedRect(
+                D2D1::RectF(drawL, thumbY, drawR, thumbY + thumbH), r, r), g_brush.Get());
+        } else {
+            g_rcScrollTrack = {};
+            g_rcScrollThumb = {};
+        }
     }
 
     g_rt->PopAxisAlignedClip();
@@ -1334,35 +1366,82 @@ LRESULT CALLBACK PopupWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam)
     case WM_PAINT:
         PaintPopup(hwnd);
         return 0;
+    case WM_LBUTTONDOWN: {
+        float xDip = PxToDip(static_cast<float>(GET_X_LPARAM(lParam)));
+        float yDip = PxToDip(static_cast<float>(GET_Y_LPARAM(lParam)));
+        if (g_rcScrollTrack.bottom > g_rcScrollTrack.top && PtInD2DRect(xDip, yDip, g_rcScrollTrack)) {
+            float viewH = g_rcScrollTrack.bottom - g_rcScrollTrack.top;
+            float contentH = static_cast<float>(g_filteredIndices.size()) * kRowH;
+            float maxScroll = std::max(0.0f, contentH - viewH);
+            float thumbH = g_rcScrollThumb.bottom - g_rcScrollThumb.top;
+            float usableH = std::max(1.0f, viewH - thumbH);
+            if (!PtInD2DRect(xDip, yDip, g_rcScrollThumb)) {
+                float ratio = std::clamp((yDip - g_rcScrollTrack.top - thumbH * 0.5f) / usableH, 0.0f, 1.0f);
+                g_scrollY = ratio * maxScroll;
+            }
+            g_draggingScroll = true;
+            g_scrollDragStartY = yDip;
+            g_scrollDragStartOffset = g_scrollY;
+            SetCapture(hwnd);
+            InvalidateRect(hwnd, nullptr, FALSE);
+            return 0;
+        }
+        return 0;
+    }
+    case WM_CAPTURECHANGED:
+        if (g_draggingScroll) {
+            g_draggingScroll = false;
+            InvalidateRect(hwnd, nullptr, FALSE);
+        }
+        return 0;
     case WM_MOUSEMOVE: {
         float xDip = PxToDip(static_cast<float>(GET_X_LPARAM(lParam)));
         float yDip = PxToDip(static_cast<float>(GET_Y_LPARAM(lParam)));
+        if (g_draggingScroll) {
+            float viewH = std::max(1.0f, g_rcScrollTrack.bottom - g_rcScrollTrack.top);
+            float contentH = static_cast<float>(g_filteredIndices.size()) * kRowH;
+            float maxScroll = std::max(0.0f, contentH - viewH);
+            float thumbH = g_rcScrollThumb.bottom - g_rcScrollThumb.top;
+            float usableH = std::max(1.0f, viewH - thumbH);
+            g_scrollY = std::clamp(g_scrollDragStartOffset + ((yDip - g_scrollDragStartY) / usableH) * maxScroll,
+                                   0.0f, maxScroll);
+            InvalidateRect(hwnd, nullptr, FALSE);
+            return 0;
+        }
         RECT rc = {};
         GetClientRect(hwnd, &rc);
         float hDip = PxToDip(static_cast<float>(rc.bottom - rc.top));
         float listBottom = g_multiSelectedIds.size() >= 2 ? (hDip - kMergeBarH) : hDip;
 
         bool newClose = PtInD2DRect(xDip, yDip, g_rcCloseBtn);
+        bool newScroll = (g_rcScrollTrack.bottom > g_rcScrollTrack.top) && PtInD2DRect(xDip, yDip, g_rcScrollTrack);
         int newTab = -1;
         for (int i = 0; i < 6; ++i) {
             if (PtInD2DRect(xDip, yDip, g_tabRects[i])) { newTab = i; break; }
         }
         int newHover = -1;
-        if (yDip >= kListTop && yDip < listBottom) {
+        if (!newScroll && yDip >= kListTop && yDip < listBottom) {
             int row = static_cast<int>((yDip - kListTop + g_scrollY) / kRowH);
             if (row >= 0 && row < static_cast<int>(g_filteredIndices.size())) {
                 newHover = row;
             }
         }
-        if (newHover != g_hoverRow || newTab != g_hoverTab || newClose != g_hoverClose) {
+        if (newHover != g_hoverRow || newTab != g_hoverTab || newClose != g_hoverClose || newScroll != g_hoverScroll) {
             g_hoverRow = newHover;
             g_hoverTab = newTab;
             g_hoverClose = newClose;
+            g_hoverScroll = newScroll;
             InvalidateRect(hwnd, nullptr, FALSE);
         }
         return 0;
     }
     case WM_LBUTTONUP: {
+        if (g_draggingScroll) {
+            g_draggingScroll = false;
+            ReleaseCapture();
+            InvalidateRect(hwnd, nullptr, FALSE);
+            return 0;
+        }
         float xDip = PxToDip(static_cast<float>(GET_X_LPARAM(lParam)));
         float yDip = PxToDip(static_cast<float>(GET_Y_LPARAM(lParam)));
         RECT rc = {};
