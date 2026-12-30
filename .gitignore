@@ -1,5 +1,7 @@
-# 构建产物
+# 构建产物与临时编译目录
 build/
+_build_tmp/
+release/
 out/
 .vs/
 CMakeCache.txt
