@@ -992,6 +992,8 @@ bool EnsurePopupD2D(HWND hwnd) {
     if (!g_dwriteFactory) {
         if (FAILED(DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED, __uuidof(IDWriteFactory),
                                        reinterpret_cast<IUnknown**>(g_dwriteFactory.GetAddressOf())))) return false;
+    }
+    if (!g_fmtTitle) {
         auto makeFmt = [&](float sz, DWRITE_FONT_WEIGHT w, DWRITE_TEXT_ALIGNMENT align, ComPtr<IDWriteTextFormat>& out) {
             g_dwriteFactory->CreateTextFormat(L"Microsoft YaHei UI", nullptr, w,
                                               DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STRETCH_NORMAL,
@@ -1638,7 +1640,8 @@ void ShowOrTogglePopup(HWND hostHwnd, const RECT* anchorScreen) {
             0, 0, wPx, hPx,
             nullptr, nullptr, g_hInst, nullptr);
         if (g_popupHwnd) {
-            SetLayeredWindowAttributes(g_popupHwnd, 0, g_alpha, LWA_ALPHA);
+            // 先设为全透明，待首帧 D2D 绘制完毕后再瞬间显现，彻底消除黑框闪烁
+            SetLayeredWindowAttributes(g_popupHwnd, 0, 0, LWA_ALPHA);
         }
 
         MARGINS m = { 1, 1, 1, 1 };
@@ -1699,16 +1702,27 @@ void ShowOrTogglePopup(HWND hostHwnd, const RECT* anchorScreen) {
     RebuildFiltered();
 
     if (g_host.SetPopupActive) g_host.SetPopupActive(TRUE);
+    EnsurePopupD2D(g_popupHwnd);
     SetWindowPos(g_popupHwnd, HWND_TOPMOST, x, y, wPx, hPx, SWP_SHOWWINDOW);
+    InvalidateRect(g_popupHwnd, nullptr, FALSE);
+    UpdateWindow(g_popupHwnd);
+    SetLayeredWindowAttributes(g_popupHwnd, 0, g_alpha, LWA_ALPHA);
     SetForegroundWindow(g_popupHwnd);
     if (g_searchHwnd) SetFocus(g_searchHwnd);
-    InvalidateRect(g_popupHwnd, nullptr, FALSE);
 }
 
 BOOL WINAPI PluginOnLoad(const SonicHostAPI* host) {
     if (!host || host->apiVersion != SONIC_PLUGIN_API_VERSION) return FALSE;
     g_host = *host;
     EnsureWic();
+    // 预热 D2D / DWrite 工厂，消除首次弹窗时的工厂初始化延迟
+    if (!g_d2dFactory) {
+        D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, g_d2dFactory.GetAddressOf());
+    }
+    if (!g_dwriteFactory) {
+        DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED, __uuidof(IDWriteFactory),
+                            reinterpret_cast<IUnknown**>(g_dwriteFactory.GetAddressOf()));
+    }
     LoadHistory();
 
     WNDCLASSEXW wc = {};

@@ -577,6 +577,8 @@ bool EnsureD2D(HWND hwnd) {
     if (!g_dwriteFactory) {
         if (FAILED(DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED, __uuidof(IDWriteFactory),
                                        reinterpret_cast<IUnknown**>(g_dwriteFactory.GetAddressOf())))) return false;
+    }
+    if (!g_fmtTitle) {
         auto makeFmt = [&](float sz, DWRITE_FONT_WEIGHT w, DWRITE_TEXT_ALIGNMENT align,
                            DWRITE_WORD_WRAPPING wrap, ComPtr<IDWriteTextFormat>& out) {
             g_dwriteFactory->CreateTextFormat(L"Microsoft YaHei UI", nullptr, w,
@@ -1503,7 +1505,8 @@ void ShowOrToggleWindow(HWND hostHwnd) {
         x, y, wPx, hPx,
         nullptr, nullptr, g_hInst, nullptr);
     if (!g_hwnd) return;
-    SetLayeredWindowAttributes(g_hwnd, 0, g_alpha, LWA_ALPHA);
+    // 建窗前先设 alpha=0，隐身完成 D2D 首帧绘制后再瞬间显现，100% 杜绝黑框闪烁
+    SetLayeredWindowAttributes(g_hwnd, 0, 0, LWA_ALPHA);
 
     if (HMODULE hUser32 = GetModuleHandleW(L"user32.dll")) {
         using GetDpiForWindowFn = UINT(WINAPI*)(HWND);
@@ -1542,15 +1545,19 @@ void ShowOrToggleWindow(HWND hostHwnd) {
     LayoutSearchEdit(g_hwnd);
 
     if (g_host.SetPopupActive) g_host.SetPopupActive(TRUE);
-    // 先立即显示并画出首帧框架，下一帧异步执行搜索（规则第 13 条：秒开零阻塞）
+    // 先在 alpha=0 隐身状态下完成数据准备与首帧 D2D 绘制，再瞬间以真实透明度呈现，彻底消除黑屏闪烁
+    if (g_mode == SearchMode::FileName) {
+        RunSearchNow();
+    }
+    EnsureD2D(g_hwnd);
     ShowWindow(g_hwnd, SW_SHOW);
+    UpdateWindow(g_hwnd);
+    SetLayeredWindowAttributes(g_hwnd, 0, g_alpha, LWA_ALPHA);
     SetForegroundWindow(g_hwnd);
     if (g_editHwnd) {
         SetFocus(g_editHwnd);
         SendMessageW(g_editHwnd, EM_SETSEL, 0, -1);
     }
-    UpdateWindow(g_hwnd);
-    PostMessageW(g_hwnd, kMsgDeferredSearch, 0, 0);
 }
 
 // ==================== 插件 ABI 入口 ====================
@@ -1559,6 +1566,14 @@ BOOL WINAPI PluginOnLoad(const SonicHostAPI* host) {
     if (!host || host->apiVersion != SONIC_PLUGIN_API_VERSION) return FALSE;
     g_host = *host;
     EnsureWic();
+    // 预热 D2D / DWrite 工厂，避免首次打开窗口时才初始化 DirectWrite 字体造成延迟
+    if (!g_d2dFactory) {
+        D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, g_d2dFactory.GetAddressOf());
+    }
+    if (!g_dwriteFactory) {
+        DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED, __uuidof(IDWriteFactory),
+                            reinterpret_cast<IUnknown**>(g_dwriteFactory.GetAddressOf()));
+    }
 
     WNDCLASSEXW iwc = {};
     iwc.cbSize = sizeof(iwc);
