@@ -9,24 +9,24 @@
 
 namespace {
 
-// 轻量预读 config.json 中的 runAsAdmin 开关（文件不存在或未设为 false 时默认 true）
+// 轻量预读 config.json 中的 runAsAdmin 开关（默认 false，仅当明确设为 true 时双击自动提权）
 bool ShouldAutoElevateFromConfig() {
     std::wstring cfgPath = sonic::ShellHelper::GetDataDir() + L"\\config.json";
     HANDLE hFile = CreateFileW(cfgPath.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE,
                                nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
-    if (hFile == INVALID_HANDLE_VALUE) return true;
+    if (hFile == INVALID_HANDLE_VALUE) return false;
     char buf[4096] = {};
     DWORD rd = 0;
     BOOL ok = ReadFile(hFile, buf, sizeof(buf) - 1, &rd, nullptr);
     CloseHandle(hFile);
-    if (!ok || rd == 0) return true;
+    if (!ok || rd == 0) return false;
     std::string head(buf, rd);
     size_t pos = head.find("\"runAsAdmin\"");
-    if (pos == std::string::npos) return true;
+    if (pos == std::string::npos) return false;
     size_t colon = head.find(':', pos + 12);
-    if (colon == std::string::npos) return true;
+    if (colon == std::string::npos) return false;
     while (colon + 1 < head.size() && (head[colon + 1] == ' ' || head[colon + 1] == '\t')) ++colon;
-    return head.compare(colon + 1, 5, "false") != 0;
+    return head.compare(colon + 1, 4, "true") == 0;
 }
 
 void EnablePerMonitorDpiV2() {

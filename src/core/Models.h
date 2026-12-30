@@ -124,7 +124,7 @@ struct PluginEntry {
 struct AppConfig {
     // --- 基础 ---
     HotkeyBinding toggleHotkey = { MOD_ALT, VK_SPACE }; // 呼出快捷键（默认 Alt+Space）
-    bool runAsAdmin = true;                             // 管理员权限启动（双击默认提权，按实际启动权限同步初始态）
+    bool runAsAdmin = false;                            // 管理员权限启动（默认关闭，开启后双击自动提权）
     bool alwaysOnTop = true;                            // 置顶启动器（默认开启）
     bool hideOnFullscreen = true;                       // 全屏模式保持隐藏（默认开启）
     bool autoDockHide = true;                           // 程序自动收缩（默认开启）

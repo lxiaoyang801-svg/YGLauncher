@@ -297,7 +297,7 @@ bool ConfigStore::LoadFromFile(const std::wstring& filePath, AppConfig& outConfi
     AppConfig cfg;
     cfg.toggleHotkey.modifiers = static_cast<uint32_t>(root.getInt("toggleHotkeyMods", MOD_ALT));
     cfg.toggleHotkey.vk = static_cast<uint32_t>(root.getInt("toggleHotkeyVk", VK_SPACE));
-    cfg.runAsAdmin = root.getBool("runAsAdmin", true);
+    cfg.runAsAdmin = root.getBool("runAsAdmin", false);
     cfg.alwaysOnTop = root.getBool("alwaysOnTop", true);
     cfg.hideOnFullscreen = root.getBool("hideOnFullscreen", true);
     cfg.autoDockHide = root.getBool("autoDockHide", true);
