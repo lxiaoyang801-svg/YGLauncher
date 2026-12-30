@@ -22,6 +22,7 @@ target_link_libraries(FileQuickSearch PRIVATE
     uuid
     user32
     gdi32
+    advapi32
     psapi
 )
 

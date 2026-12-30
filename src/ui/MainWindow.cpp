@@ -187,10 +187,6 @@ void MainWindow::RegisterAllHotkeys() {
 bool MainWindow::Create(HINSTANCE hInstance, bool startMinimized) {
     m_hInstance = hInstance;
     ConfigStore::Load(m_config);
-    // 若配置开启管理员启动但用户取消了 UAC 降级为普通权限，同步开关为关闭态
-    if (m_config.runAsAdmin && !ShellHelper::IsProcessElevated()) {
-        m_config.runAsAdmin = false;
-    }
     m_renderer.Initialize();
     m_iconCache.Initialize();
 

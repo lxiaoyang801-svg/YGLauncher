@@ -41,7 +41,6 @@ enum CtrlId : int {
     kCtrlNone = 0,
     kCtrlToggleHotkey,
     kCtrlAutoStart,
-    kCtrlRunAsAdmin,
     kCtrlAlwaysOnTop,
     kCtrlHideOnFullscreen,
     kCtrlAutoDockHide,
@@ -350,7 +349,6 @@ void SettingsWindow::RebuildLayout() {
     m_controls.push_back({ kCtrlToggleHotkey, 0, D2D1::RectF(rightEdge - 150.0f, y + 5.0f, rightEdge, y + 31.0f) });
     y += rowH;
     addToggle(kCtrlAutoStart, y);        y += rowH;
-    addToggle(kCtrlRunAsAdmin, y);       y += rowH;
     addToggle(kCtrlAlwaysOnTop, y);      y += rowH;
     addToggle(kCtrlHideOnFullscreen, y); y += rowH;
     addToggle(kCtrlAutoDockHide, y);     y += rowH;
@@ -618,7 +616,6 @@ void SettingsWindow::OnPaint() {
             m_recordingMode == 1);
     y += 38.0f;
     drawRowText(y, L"软件自启动");         drawToggle(kCtrlAutoStart, m_autoStart); y += 38.0f;
-    drawRowText(y, L"管理员权限启动");     drawToggle(kCtrlRunAsAdmin, m_config->runAsAdmin); y += 38.0f;
     drawRowText(y, L"置顶启动器");         drawToggle(kCtrlAlwaysOnTop, m_config->alwaysOnTop); y += 38.0f;
     drawRowText(y, L"全屏模式保持隐藏");    drawToggle(kCtrlHideOnFullscreen, m_config->hideOnFullscreen); y += 38.0f;
     drawRowText(y, L"程序自动收缩");       drawToggle(kCtrlAutoDockHide, m_config->autoDockHide); y += 38.0f;
@@ -1014,22 +1011,6 @@ void SettingsWindow::HandleClick(float xDip, float yDip) {
             ShellHelper::SetAutoStart(m_autoStart);
             InvalidateRect(m_hwnd, nullptr, FALSE);
             return;
-        case kCtrlRunAsAdmin: {
-            bool wantAdmin = !m_config->runAsAdmin;
-            m_config->runAsAdmin = wantAdmin;
-            if (m_cb.onConfigChanged) m_cb.onConfigChanged(false, false);
-            if (wantAdmin && !ShellHelper::IsProcessElevated()) {
-                // 立即以管理员身份重启，若 UAC 被取消则恢复关闭状态
-                if (ShellHelper::RelaunchAsAdmin(L"--elevate-restart")) {
-                    PostQuitMessage(0);
-                    return;
-                }
-                m_config->runAsAdmin = false;
-                if (m_cb.onConfigChanged) m_cb.onConfigChanged(false, false);
-            }
-            InvalidateRect(m_hwnd, nullptr, FALSE);
-            return;
-        }
         case kCtrlAlwaysOnTop:
             m_config->alwaysOnTop = !m_config->alwaysOnTop;
             if (m_cb.onConfigChanged) m_cb.onConfigChanged(false, false);

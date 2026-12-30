@@ -93,10 +93,17 @@ int g_hoverRow = -1;
 int g_hoverTab = -1;
 bool g_hoverClose = false;
 bool g_hoverRebuild = false;
+bool g_hoverAdminChk = false;
 bool g_hoverRegex = false;
 bool g_hoverPreviewBtn = false;
 bool g_hoverBrowseDir = false;
 bool g_hoverRunContent = false;
+
+// 管理员临时提权 MFT 建索偏好（持久化到插件数据目录，与主程序零耦合）
+bool g_useAdminMft = false;
+bool g_adminMftTriggeredThisSession = false;
+std::atomic<bool> g_adminBuildRunning{ false };
+std::thread g_adminBuildThread;
 
 // 预览面板状态（QuickLook 轻量预览）
 bool g_previewOpen = false;
@@ -109,6 +116,7 @@ D2D1_RECT_F g_rcModeFile = {};
 D2D1_RECT_F g_rcModeDoc = {};
 D2D1_RECT_F g_rcCloseBtn = {};
 D2D1_RECT_F g_rcRebuildBtn = {};
+D2D1_RECT_F g_rcAdminChk = {};
 D2D1_RECT_F g_rcPreviewToggle = {};
 D2D1_RECT_F g_rcRegexBtn = {};
 D2D1_RECT_F g_rcBrowseDirBtn = {};
@@ -750,6 +758,32 @@ void PaintWindow(HWND hwnd) {
     g_rcCloseBtn = D2D1::RectF(w - 34, 6, w - 8, kTitleH - 6);
     g_rcRebuildBtn = D2D1::RectF(w - 114, 6, w - 42, kTitleH - 6);
     g_rcPreviewToggle = D2D1::RectF(w - 188, 6, w - 122, kTitleH - 6);
+    g_rcAdminChk = isFileMode ? D2D1::RectF(w - 294, 6, w - 196, kTitleH - 6) : D2D1::RectF(0, 0, 0, 0);
+
+    if (isFileMode) {
+        if (g_hoverAdminChk) {
+            g_brush->SetColor(Hex(pal.btnHoverBg));
+            g_rt->FillRoundedRectangle(D2D1::RoundedRect(g_rcAdminChk, 5, 5), g_brush.Get());
+        }
+        // 复选框方框
+        float boxS = 12.0f;
+        float boxX = g_rcAdminChk.left + 6.0f;
+        float boxY = (g_rcAdminChk.top + g_rcAdminChk.bottom - boxS) * 0.5f;
+        D2D1_RECT_F boxRc = D2D1::RectF(boxX, boxY, boxX + boxS, boxY + boxS);
+        if (g_useAdminMft) {
+            g_brush->SetColor(Hex(pal.accent));
+            g_rt->FillRoundedRectangle(D2D1::RoundedRect(boxRc, 3, 3), g_brush.Get());
+            g_brush->SetColor(Hex(0xFFFFFF));
+            g_rt->DrawLine(D2D1::Point2F(boxX + 2.8f, boxY + 6.2f), D2D1::Point2F(boxX + 5.2f, boxY + 8.8f), g_brush.Get(), 1.5f);
+            g_rt->DrawLine(D2D1::Point2F(boxX + 5.2f, boxY + 8.8f), D2D1::Point2F(boxX + 9.4f, boxY + 3.6f), g_brush.Get(), 1.5f);
+        } else {
+            g_brush->SetColor(Hex(pal.border));
+            g_rt->DrawRoundedRectangle(D2D1::RoundedRect(boxRc, 3, 3), g_brush.Get(), 1.2f);
+        }
+        g_brush->SetColor(Hex(g_useAdminMft ? pal.accent : pal.textMuted));
+        D2D1_RECT_F lblRc = D2D1::RectF(boxX + boxS + 5.0f, g_rcAdminChk.top, g_rcAdminChk.right - 2.0f, g_rcAdminChk.bottom);
+        g_rt->DrawTextW(L"管理员运行", 5, g_fmtMeta.Get(), lblRc, g_brush.Get());
+    }
 
     if (g_previewOpen || g_hoverPreviewBtn) {
         g_brush->SetColor(Hex(g_previewOpen ? pal.tabActiveBg : pal.btnHoverBg));
@@ -1120,6 +1154,7 @@ LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) 
             !PtInRectF(xDip, yDip, g_rcModeDoc) &&
             !PtInRectF(xDip, yDip, g_rcCloseBtn) &&
             !PtInRectF(xDip, yDip, g_rcRebuildBtn) &&
+            !PtInRectF(xDip, yDip, g_rcAdminChk) &&
             !PtInRectF(xDip, yDip, g_rcPreviewToggle)) {
             return HTCAPTION;
         }
@@ -1156,6 +1191,62 @@ LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) 
         if (g_previewOpen) UpdatePreviewForSelection();
         InvalidateRect(hwnd, nullptr, FALSE);
         return 0;
+    case WM_APP + 219: {
+        // 触发临时管理员权限 MFT 建索（独立短命进程，建完自动退出并瞬时载入快照）
+        if (g_adminBuildRunning.exchange(true)) return 0;
+        if (g_adminBuildThread.joinable()) g_adminBuildThread.join();
+        std::wstring snapPath = GetSnapshotFilePath();
+        g_adminBuildThread = std::thread([snapPath]() {
+            auto isElevated = []() -> bool {
+                HANDLE hTok = nullptr;
+                if (!OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &hTok)) return false;
+                TOKEN_ELEVATION elev = {};
+                DWORD cb = 0;
+                bool ok = GetTokenInformation(hTok, TokenElevation, &elev, sizeof(elev), &cb) && (elev.TokenIsElevated != 0);
+                CloseHandle(hTok);
+                return ok;
+            };
+
+            if (isElevated()) {
+                g_engine.RebuildAsync();
+                g_adminBuildRunning.store(false);
+                return;
+            }
+
+            wchar_t dllPath[MAX_PATH] = {};
+            wchar_t sysDir[MAX_PATH] = {};
+            bool launched = false;
+            if (g_hInst && GetModuleFileNameW(g_hInst, dllPath, MAX_PATH) > 0 &&
+                GetSystemDirectoryW(sysDir, MAX_PATH) > 0) {
+                std::wstring rundll = std::wstring(sysDir) + L"\\rundll32.exe";
+                // 注意：rundll32 必须传不带 W 的基名，系统才会匹配 RunMftIndexHelperW 并传入宽字符路径
+                std::wstring params = std::wstring(L"\"") + dllPath + L"\",RunMftIndexHelper \"" + snapPath + L"\"";
+                SHELLEXECUTEINFOW sei = {};
+                sei.cbSize = sizeof(sei);
+                sei.fMask = SEE_MASK_NOCLOSEPROCESS | SEE_MASK_NOASYNC;
+                sei.lpVerb = L"runas";
+                sei.lpFile = rundll.c_str();
+                sei.lpParameters = params.c_str();
+                sei.nShow = SW_HIDE;
+                g_engine.SetExternalIndexingState(true);
+                if (ShellExecuteExW(&sei)) {
+                    launched = true;
+                    if (sei.hProcess) {
+                        WaitForSingleObject(sei.hProcess, 60000);
+                        CloseHandle(sei.hProcess);
+                    }
+                    g_engine.ReloadFromSnapshot();
+                }
+                g_engine.SetExternalIndexingState(false);
+            }
+            if (!launched) {
+                // 用户取消 UAC 时静默回退普通目录重建，不报错不卡死
+                g_engine.RebuildAsync();
+            }
+            g_adminBuildRunning.store(false);
+        });
+        return 0;
+    }
     case SONIC_PLUGIN_MSG_APPEARANCE_CHANGED:
         g_isDark = (wParam != 0);
         g_alpha = static_cast<uint8_t>(lParam < 60 ? 60 : (lParam > 255 ? 255 : lParam));
@@ -1194,6 +1285,7 @@ LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) 
 
         bool nc = PtInRectF(xDip, yDip, g_rcCloseBtn);
         bool nr = PtInRectF(xDip, yDip, g_rcRebuildBtn);
+        bool na = (g_mode == SearchMode::FileName) && PtInRectF(xDip, yDip, g_rcAdminChk);
         bool np = PtInRectF(xDip, yDip, g_rcPreviewToggle);
         bool nx = PtInRectF(xDip, yDip, g_rcRegexBtn);
         bool nb = PtInRectF(xDip, yDip, g_rcBrowseDirBtn);
@@ -1209,10 +1301,10 @@ LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) 
             int row = static_cast<int>((yDip - ListTopDip() + g_scrollY) / kRowH);
             if (row >= 0 && row < static_cast<int>(CurrentResultCount())) nh = row;
         }
-        if (nc != g_hoverClose || nr != g_hoverRebuild || np != g_hoverPreviewBtn ||
+        if (nc != g_hoverClose || nr != g_hoverRebuild || na != g_hoverAdminChk || np != g_hoverPreviewBtn ||
             nx != g_hoverRegex || nb != g_hoverBrowseDir || nrc != g_hoverRunContent ||
             nt != g_hoverTab || nh != g_hoverRow) {
-            g_hoverClose = nc; g_hoverRebuild = nr; g_hoverPreviewBtn = np;
+            g_hoverClose = nc; g_hoverRebuild = nr; g_hoverAdminChk = na; g_hoverPreviewBtn = np;
             g_hoverRegex = nx; g_hoverBrowseDir = nb; g_hoverRunContent = nrc;
             g_hoverTab = nt; g_hoverRow = nh;
             InvalidateRect(hwnd, nullptr, FALSE);
@@ -1251,8 +1343,29 @@ LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) 
             InvalidateRect(hwnd, nullptr, FALSE);
             return 0;
         }
+        if (g_mode == SearchMode::FileName && PtInRectF(xDip, yDip, g_rcAdminChk)) {
+            g_useAdminMft = !g_useAdminMft;
+            // 保存偏好，勾选后下次打开文件快搜或点击重建索引时自动临时申请管理员 MFT 建索
+            std::wstring prefPath = GetSnapshotFilePath();
+            size_t slash = prefPath.find_last_of(L"\\/");
+            std::wstring dir = (slash == std::wstring::npos) ? L"." : prefPath.substr(0, slash);
+            HANDLE hPref = CreateFileW((dir + L"\\file_quick_search_prefs.dat").c_str(),
+                                       GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+            if (hPref != INVALID_HANDLE_VALUE) {
+                const char* line = g_useAdminMft ? "admin_mft=1\n" : "admin_mft=0\n";
+                DWORD w = 0;
+                WriteFile(hPref, line, static_cast<DWORD>(strlen(line)), &w, nullptr);
+                CloseHandle(hPref);
+            }
+            InvalidateRect(hwnd, nullptr, FALSE);
+            return 0;
+        }
         if (g_mode == SearchMode::FileName && PtInRectF(xDip, yDip, g_rcRebuildBtn)) {
-            g_engine.RebuildAsync();
+            if (g_useAdminMft) {
+                PostMessageW(hwnd, WM_APP + 219, 0, 0);
+            } else {
+                g_engine.RebuildAsync();
+            }
             InvalidateRect(hwnd, nullptr, FALSE);
             return 0;
         }
@@ -1563,6 +1676,11 @@ void ShowOrToggleWindow(HWND hostHwnd) {
         SetFocus(g_editHwnd);
         SendMessageW(g_editHwnd, EM_SETSEL, 0, -1);
     }
+    // 若用户勾选了“管理员运行”，本次会话首次打开文件快搜时异步触发一次临时管理员 MFT 建索（不阻塞窗口秒开）
+    if (g_useAdminMft && !g_adminMftTriggeredThisSession) {
+        g_adminMftTriggeredThisSession = true;
+        PostMessageW(g_hwnd, WM_APP + 219, 0, 0);
+    }
 }
 
 // ==================== 插件 ABI 入口 ====================
@@ -1589,6 +1707,21 @@ BOOL WINAPI PluginOnLoad(const SonicHostAPI* host) {
     g_idleHwnd = CreateWindowExW(0, kIdleWndClass, L"", 0, 0, 0, 0, 0, HWND_MESSAGE, nullptr, g_hInst, nullptr);
 
     std::wstring snapPath = GetSnapshotFilePath();
+    // 读取插件自身的“管理员运行”偏好（与主程序零耦合）
+    {
+        size_t slash = snapPath.find_last_of(L"\\/");
+        std::wstring dir = (slash == std::wstring::npos) ? L"." : snapPath.substr(0, slash);
+        HANDLE hPref = CreateFileW((dir + L"\\file_quick_search_prefs.dat").c_str(),
+                                   GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+        if (hPref != INVALID_HANDLE_VALUE) {
+            char buf[64] = {};
+            DWORD rd = 0;
+            if (ReadFile(hPref, buf, sizeof(buf) - 1, &rd, nullptr) && rd > 0) {
+                g_useAdminMft = (strstr(buf, "admin_mft=1") != nullptr);
+            }
+            CloseHandle(hPref);
+        }
+    }
     g_engine.Start(snapPath, []() {
         HWND h = g_hwnd;
         if (h && IsWindow(h)) PostMessageW(h, kMsgIndexUpdated, 0, 0);
@@ -1598,6 +1731,7 @@ BOOL WINAPI PluginOnLoad(const SonicHostAPI* host) {
 
 void WINAPI PluginOnUnload() {
     CloseSearchWindow();
+    if (g_adminBuildThread.joinable()) g_adminBuildThread.join();
     g_contentEngine.Stop();
     g_engine.Stop();
     if (g_idleHwnd) {
@@ -1647,4 +1781,18 @@ BOOL APIENTRY DllMain(HMODULE hModule, DWORD reason, LPVOID) {
 
 extern "C" __declspec(dllexport) const SonicPluginAPI* WINAPI SonicPlugin_GetAPI() {
     return &g_api;
+}
+
+// 供 rundll32.exe 临时提权调用的 MFT 全盘建索入口（建完快照立即退出，峰值内存不残留常驻进程）
+extern "C" __declspec(dllexport) void CALLBACK RunMftIndexHelperW(
+    HWND /*hwnd*/, HINSTANCE /*hinst*/, LPWSTR lpszCmdLine, int /*nCmdShow*/) {
+    if (!lpszCmdLine || lpszCmdLine[0] == L'\0') return;
+    std::wstring fullCmd = std::wstring(L"helper ") + lpszCmdLine;
+    int argc = 0;
+    LPWSTR* argv = CommandLineToArgvW(fullCmd.c_str(), &argc);
+    if (!argv) return;
+    if (argc >= 2 && argv[1][0] != L'\0') {
+        fqs::FileIndexEngine::BuildAndSaveSnapshotSync(argv[1]);
+    }
+    LocalFree(argv);
 }

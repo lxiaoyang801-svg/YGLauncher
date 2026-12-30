@@ -234,6 +234,32 @@ void FileIndexEngine::RebuildAsync() {
     if (m_wakeEvent) SetEvent(m_wakeEvent);
 }
 
+bool FileIndexEngine::ReloadFromSnapshot() {
+    if (m_snapshotPath.empty()) return false;
+    IndexData snap;
+    if (!LoadSnapshot(snap) || snap.entries.empty()) return false;
+    {
+        std::lock_guard<std::mutex> lk(m_dataMutex);
+        m_data = std::move(snap);
+    }
+    if (!m_stopFlag.load() && m_onUpdated) m_onUpdated();
+    return true;
+}
+
+void FileIndexEngine::SetExternalIndexingState(bool busy) {
+    m_isIndexing.store(busy);
+    if (!m_stopFlag.load() && m_onUpdated) m_onUpdated();
+}
+
+bool FileIndexEngine::BuildAndSaveSnapshotSync(const std::wstring& snapshotPath) {
+    if (snapshotPath.empty()) return false;
+    FileIndexEngine temp;
+    temp.m_snapshotPath = snapshotPath;
+    IndexData fresh;
+    if (!temp.BuildAllVolumes(fresh) || fresh.entries.empty()) return false;
+    return temp.SaveSnapshot(fresh);
+}
+
 IndexStatus FileIndexEngine::GetStatus() const {
     IndexStatus st;
     st.isIndexing = m_isIndexing.load();
@@ -386,10 +412,26 @@ void FileIndexEngine::WorkerMain(bool loadSnapshotFirst) {
         if (!m_stopFlag.load() && m_onUpdated) m_onUpdated();
     };
 
-    // 如果没有快照，立刻建索；已有快照则稍等 3 秒再后台静默刷新，不抢占开机 I/O
+    // 如果没有快照，立刻建索；已有快照时：若已是高完整度 MFT 快照且当前无管理员权限，保留 MFT 快照不降级覆盖
+    auto isElevatedNow = []() -> bool {
+        HANDLE hTok = nullptr;
+        if (!OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &hTok)) return false;
+        TOKEN_ELEVATION elev = {};
+        DWORD cb = 0;
+        bool ok = GetTokenInformation(hTok, TokenElevation, &elev, sizeof(elev), &cb) && (elev.TokenIsElevated != 0);
+        CloseHandle(hTok);
+        return ok;
+    };
+
+    bool snapIsMft = false;
+    {
+        std::lock_guard<std::mutex> lk(m_dataMutex);
+        snapIsMft = m_data.usedMft;
+    }
+
     if (!hadSnapshot) {
         runBuild();
-    } else if (m_wakeEvent) {
+    } else if (m_wakeEvent && (!snapIsMft || isElevatedNow())) {
         DWORD waitRes = WaitForSingleObject(m_wakeEvent, 3000);
         if (!m_stopFlag.load() && (waitRes == WAIT_TIMEOUT || m_rebuildRequested.exchange(false))) {
             runBuild();
@@ -401,8 +443,10 @@ void FileIndexEngine::WorkerMain(bool loadSnapshotFirst) {
     while (!m_stopFlag.load()) {
         if (!m_wakeEvent) break;
         bool hasUsn = false;
+        bool curUsedMft = false;
         {
             std::lock_guard<std::mutex> lk(m_dataMutex);
+            curUsedMft = m_data.usedMft;
             hasUsn = m_data.usedMft && !m_data.usnVolumes.empty();
         }
         DWORD waitMs = hasUsn ? 2000 : (10 * 60 * 1000);
@@ -420,7 +464,7 @@ void FileIndexEngine::WorkerMain(bool loadSnapshotFirst) {
                     runBuild();
                     idleTicks = 0;
                 }
-            } else {
+            } else if (!curUsedMft || isElevatedNow()) {
                 runBuild();
             }
         }

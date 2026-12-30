@@ -78,6 +78,15 @@ public:
     // 手动触发全量重建索引
     void RebuildAsync();
 
+    // 从磁盘快照重新载入（用于临时提权 MFT 进程建完快照后瞬时切换内存索引）
+    bool ReloadFromSnapshot();
+
+    // 设置外部建索状态提示（如临时提权 MFT 建索期间）
+    void SetExternalIndexingState(bool busy);
+
+    // 同步执行全盘建索并保存快照（供 rundll32 临时提权进程调用）
+    static bool BuildAndSaveSnapshotSync(const std::wstring& snapshotPath);
+
     // 记录文件/文件夹被打开的次数（对齐 Everything Run Count 优先排序）
     void RecordOpen(const std::wstring& fullPath);
 
