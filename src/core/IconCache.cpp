@@ -248,15 +248,6 @@ ID2D1Bitmap* IconCache::GetItemBitmap(ID2D1RenderTarget* rt, uint64_t itemId, co
     }
 
     ComPtr<ID2D1Bitmap> bmp = LoadBitmapFromPng(rt, pngPath);
-    // 自动把历史遗留的低分辨率缓存（<64px）无缝升级为 128x128 高清图标
-    if (bmp && bmp->GetPixelSize().width < 64 && !m_itemUpgraded.count(itemId) &&
-        !sourcePath.empty() && !ShellHelper::IsUrlPath(sourcePath) && ShellHelper::PathExists(sourcePath)) {
-        m_itemUpgraded[itemId] = true;
-        if (ExtractAndSaveIcon(itemId, sourcePath, true)) {
-            ComPtr<ID2D1Bitmap> hiBmp = LoadBitmapFromPng(rt, pngPath);
-            if (hiBmp) bmp = std::move(hiBmp);
-        }
-    }
     if (bmp) {
         ID2D1Bitmap* raw = bmp.Get();
         m_itemBitmaps[itemId] = std::move(bmp);
