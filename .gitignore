@@ -1,0 +1,35 @@
+# 构建产物
+build/
+out/
+.vs/
+CMakeCache.txt
+CMakeFiles/
+
+# 运行时数据与缓存
+data/
+*.log
+*.tmp
+*.bak
+*.corrupt
+
+# 编译中间文件与二进制
+*.obj
+*.o
+*.pdb
+*.ilk
+*.exp
+*.lib
+*.exe
+*.dll
+*.user
+*.suo
+*.aps
+*.ncb
+*.sdf
+*.opensdf
+*.tlog
+
+# 系统/编辑器临时文件
+Thumbs.db
+Desktop.ini
+.DS_Store
