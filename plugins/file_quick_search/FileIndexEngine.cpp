@@ -1041,7 +1041,7 @@ bool FileIndexEngine::LoadSnapshot(IndexData& outData) const {
               readU32(ver) && ver == kSnapshotVersion &&
               readU32(usedMft) && readU32(volCnt) &&
               readU32(dirCnt) && readU32(poolLen) && readU32(entryCnt);
-    if (!ok || dirCnt > 1000000 || poolLen > 32 * 1024 * 1024 || entryCnt > 3000000) {
+    if (!ok || dirCnt > 2000000 || poolLen > 64 * 1024 * 1024 || entryCnt > 5000000) {
         CloseHandle(hFile);
         return false;
     }
