@@ -72,6 +72,9 @@ HWND g_targetFileDialog = nullptr;
 // 搜索模式与查询状态
 SearchMode g_mode = SearchMode::FileName;
 std::wstring g_queryText;
+std::wstring g_fileQueryText;
+std::wstring g_docQueryText;
+bool g_suppressEditChange = false;
 std::wstring g_contentRootDir;
 fqs::FilterMode g_filterMode = fqs::FilterMode::All;
 bool g_useRegex = false;
@@ -1292,12 +1295,16 @@ LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) 
     }
     case WM_COMMAND:
         if (LOWORD(wParam) == kSearchEditId && HIWORD(wParam) == EN_CHANGE && g_editHwnd) {
+            if (g_suppressEditChange) return 0;
             int len = GetWindowTextLengthW(g_editHwnd);
             std::wstring txt(len, L'\0');
             if (len > 0) GetWindowTextW(g_editHwnd, &txt[0], len + 1);
             g_queryText = std::move(txt);
             if (g_mode == SearchMode::FileName) {
+                g_fileQueryText = g_queryText;
                 SetTimer(hwnd, kTimerSearchDebounce, 35, nullptr);
+            } else {
+                g_docQueryText = g_queryText;
             }
             return 0;
         }
@@ -1351,8 +1358,14 @@ LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) 
         if (PtInRectF(xDip, yDip, g_rcCloseBtn)) { CloseSearchWindow(); return 0; }
         if (PtInRectF(xDip, yDip, g_rcModeFile) && g_mode != SearchMode::FileName) {
             g_contentEngine.Stop();
+            g_docQueryText = g_queryText;
             g_mode = SearchMode::FileName;
+            g_queryText = g_fileQueryText;
             if (g_editHwnd) {
+                g_suppressEditChange = true;
+                SetWindowTextW(g_editHwnd, g_queryText.c_str());
+                g_suppressEditChange = false;
+                SendMessageW(g_editHwnd, EM_SETSEL, g_queryText.size(), g_queryText.size());
                 SendMessageW(g_editHwnd, EM_SETCUEBANNER, TRUE,
                              reinterpret_cast<LPARAM>(L"输入关键词搜索（空格多词 / 拼音首字母 / * ? 通配符 / 目录 # 文件名）..."));
             }
@@ -1360,11 +1373,17 @@ LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) 
             return 0;
         }
         if (PtInRectF(xDip, yDip, g_rcModeDoc) && g_mode != SearchMode::DocContent) {
+            g_fileQueryText = g_queryText;
             g_mode = SearchMode::DocContent;
+            g_queryText = g_docQueryText;
             EnsureDefaultContentDir();
             g_scrollY = 0.0f;
             g_selectedRow = g_contentHits.empty() ? -1 : 0;
             if (g_editHwnd) {
+                g_suppressEditChange = true;
+                SetWindowTextW(g_editHwnd, g_queryText.c_str());
+                g_suppressEditChange = false;
+                SendMessageW(g_editHwnd, EM_SETSEL, g_queryText.size(), g_queryText.size());
                 SendMessageW(g_editHwnd, EM_SETCUEBANNER, TRUE,
                              reinterpret_cast<LPARAM>(L"输入要搜索的文档正文内容，按 Enter 或点「开始搜索」..."));
             }
