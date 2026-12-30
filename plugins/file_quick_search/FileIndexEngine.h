@@ -118,7 +118,6 @@ private:
     struct IndexData {
         std::vector<std::wstring> dirs;
         std::vector<wchar_t> namePool;
-        std::vector<wchar_t> nameLowerPool;
         std::vector<Entry> entries;
         std::vector<UsnVolumeState> usnVolumes;
         bool usedMft = false;

@@ -226,6 +226,14 @@ bool MainWindow::Create(HINSTANCE hInstance, bool startMinimized) {
 
     if (!m_hwnd) return false;
 
+    // 管理员权限运行时放行来自普通权限资源管理器/二次双击进程的消息（突破 Windows UIPI 隔离）
+    // 1) kMsgActivateInstance：确保收缩/隐藏状态下双击 EXE 能唤醒高权限已有实例
+    // 2) WM_DROPFILES / WM_COPYDATA / WM_COPYGLOBALDATA：确保管理员模式下仍支持从桌面/文件夹拖拽添加软件与插件
+    ChangeWindowMessageFilterEx(m_hwnd, kMsgActivateInstance, MSGFLT_ALLOW, nullptr);
+    ChangeWindowMessageFilterEx(m_hwnd, WM_DROPFILES, MSGFLT_ALLOW, nullptr);
+    ChangeWindowMessageFilterEx(m_hwnd, WM_COPYDATA, MSGFLT_ALLOW, nullptr);
+    ChangeWindowMessageFilterEx(m_hwnd, 0x0049 /*WM_COPYGLOBALDATA*/, MSGFLT_ALLOW, nullptr);
+
     m_dpi = QueryWindowDpi();
     ApplyWindowStyleAndRoundCorners();
     ApplyWindowEffects();
