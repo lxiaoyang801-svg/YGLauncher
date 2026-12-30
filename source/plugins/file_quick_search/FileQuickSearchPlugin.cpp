@@ -103,9 +103,11 @@ bool g_hoverBrowseDir = false;
 bool g_hoverRunContent = false;
 
 // 管理员临时提权 MFT 建索偏好（持久化到插件数据目录，与主程序零耦合）
-bool g_useAdminMft = false;
+std::atomic<bool> g_useAdminMft{ false };
 bool g_adminMftTriggeredThisSession = false;
 std::atomic<bool> g_adminBuildRunning{ false };
+std::atomic<HWND> g_hwndAtomic{ nullptr };
+HANDLE g_adminCancelEvent = nullptr;
 std::thread g_adminBuildThread;
 
 // 预览面板状态（QuickLook 轻量预览）
@@ -616,6 +618,7 @@ void CloseSearchWindow() {
     if (h && IsWindow(h)) ShowWindow(h, SW_HIDE);
     g_contentEngine.Stop();
     g_hwnd = nullptr;
+    g_hwndAtomic.store(nullptr);
     g_editHwnd = nullptr;
     g_targetFileDialog = nullptr;
     g_hits.clear();
@@ -1286,10 +1289,16 @@ LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) 
                 g_engine.SetExternalIndexingState(true);
                 if (ShellExecuteExW(&sei)) {
                     if (sei.hProcess) {
-                        WaitForSingleObject(sei.hProcess, 60000);
+                        if (g_adminCancelEvent) {
+                            HANDLE waits[2] = { g_adminCancelEvent, sei.hProcess };
+                            WaitForMultipleObjects(2, waits, FALSE, 60000);
+                        } else {
+                            WaitForSingleObject(sei.hProcess, 60000);
+                        }
                         CloseHandle(sei.hProcess);
                     }
-                    if (g_useAdminMft) {
+                    if (g_useAdminMft.load() &&
+                        (!g_adminCancelEvent || WaitForSingleObject(g_adminCancelEvent, 0) != WAIT_OBJECT_0)) {
                         g_engine.ReloadFromSnapshot();
                     }
                 }
@@ -1459,25 +1468,25 @@ LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) 
             return 0;
         }
         if (g_mode == SearchMode::FileName && PtInRectF(xDip, yDip, g_rcAdminChk)) {
-            g_useAdminMft = !g_useAdminMft;
+            bool nextAdmin = !g_useAdminMft.load();
+            g_useAdminMft.store(nextAdmin);
             std::wstring prefPath = GetPrefsFilePath();
             if (!prefPath.empty()) {
                 HANDLE hPref = CreateFileW(prefPath.c_str(),
                                            GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
                 if (hPref != INVALID_HANDLE_VALUE) {
-                    const char* line = g_useAdminMft ? "admin_mft=1\n" : "admin_mft=0\n";
+                    const char* line = nextAdmin ? "admin_mft=1\n" : "admin_mft=0\n";
                     DWORD w = 0;
                     WriteFile(hPref, line, static_cast<DWORD>(strlen(line)), &w, nullptr);
                     CloseHandle(hPref);
                 }
             }
             // 方案 1：后台异步秒切对应模式快照（0 阻塞 UI、不弹 UAC）；仅当管理员模式尚无缓存快照时才首次申请 UAC 建索
-            if (g_useAdminMft) {
+            if (nextAdmin) {
                 g_engine.SwitchSnapshotAsync(GetMftSnapshotPath(), true, [](bool loaded) {
-                    if (!loaded && g_useAdminMft) {
-                        HWND h = g_hwnd;
+                    if (!loaded && g_useAdminMft.load()) {
+                        HWND h = g_hwndAtomic.load();
                         if (h && IsWindow(h)) {
-                            g_adminMftTriggeredThisSession = true;
                             PostMessageW(h, WM_APP + 219, 0, 0);
                         }
                     }
@@ -1705,6 +1714,7 @@ LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) 
     case WM_DESTROY:
         if (hwnd == g_hwnd) {
             g_hwnd = nullptr;
+            g_hwndAtomic.store(nullptr);
             g_editHwnd = nullptr;
             ReleaseWindowD2DResources();
             ReleaseWindowGdiResources();
@@ -1757,6 +1767,7 @@ void ShowOrToggleWindow(HWND hostHwnd) {
         x, y, wPx, hPx,
         nullptr, nullptr, g_hInst, nullptr);
     if (!g_hwnd) return;
+    g_hwndAtomic.store(g_hwnd);
     // 建窗前先设 alpha=0，隐身完成 D2D 首帧绘制后再瞬间显现，100% 杜绝黑框闪烁
     SetLayeredWindowAttributes(g_hwnd, 0, 0, LWA_ALPHA);
 
@@ -1852,17 +1863,23 @@ BOOL WINAPI PluginOnLoad(const SonicHostAPI* host) {
             CloseHandle(hPref);
         }
     }
-    std::wstring initSnap = g_useAdminMft ? GetMftSnapshotPath() : GetNormalSnapshotPath();
-    g_engine.Start(initSnap, g_useAdminMft, []() {
-        HWND h = g_hwnd;
+    g_adminCancelEvent = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+    std::wstring initSnap = g_useAdminMft.load() ? GetMftSnapshotPath() : GetNormalSnapshotPath();
+    g_engine.Start(initSnap, g_useAdminMft.load(), []() {
+        HWND h = g_hwndAtomic.load();
         if (h && IsWindow(h)) PostMessageW(h, kMsgIndexUpdated, 0, 0);
     });
     return TRUE;
 }
 
 void WINAPI PluginOnUnload() {
+    if (g_adminCancelEvent) SetEvent(g_adminCancelEvent);
     CloseSearchWindow();
     if (g_adminBuildThread.joinable()) g_adminBuildThread.join();
+    if (g_adminCancelEvent) {
+        CloseHandle(g_adminCancelEvent);
+        g_adminCancelEvent = nullptr;
+    }
     g_contentEngine.Stop();
     g_engine.Stop();
     if (g_idleHwnd) {
@@ -1914,7 +1931,7 @@ extern "C" __declspec(dllexport) const SonicPluginAPI* WINAPI SonicPlugin_GetAPI
     return &g_api;
 }
 
-// 供 rundll32.exe 临时提权调用的 MFT 全盘建索入口（建完快照立即退出，峰值内存不残留常驻进程）
+// 供 rundll32.exe 临时提权调用的 MFT 全盘建索入口（建完快照立即退出，强制校验文件名防任意文件覆盖）
 extern "C" __declspec(dllexport) void CALLBACK RunMftIndexHelperW(
     HWND /*hwnd*/, HINSTANCE /*hinst*/, LPWSTR lpszCmdLine, int /*nCmdShow*/) {
     if (!lpszCmdLine || lpszCmdLine[0] == L'\0') return;
@@ -1923,7 +1940,15 @@ extern "C" __declspec(dllexport) void CALLBACK RunMftIndexHelperW(
     LPWSTR* argv = CommandLineToArgvW(fullCmd.c_str(), &argc);
     if (!argv) return;
     if (argc >= 2 && argv[1][0] != L'\0') {
-        fqs::FileIndexEngine::BuildAndSaveSnapshotSync(argv[1]);
+        std::wstring target(argv[1]);
+        std::wstring low = target;
+        std::transform(low.begin(), low.end(), low.begin(), [](wchar_t c) { return static_cast<wchar_t>(towlower(c)); });
+        const std::wstring suffix = L"\\index_mft.bin";
+        if (low.size() > suffix.size() &&
+            low.compare(low.size() - suffix.size(), suffix.size(), suffix) == 0 &&
+            target.find(L"..") == std::wstring::npos) {
+            fqs::FileIndexEngine::BuildAndSaveSnapshotSync(target);
+        }
     }
     LocalFree(argv);
 }

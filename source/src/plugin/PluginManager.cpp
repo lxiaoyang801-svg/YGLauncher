@@ -824,8 +824,15 @@ std::wstring FindRealPythonExecutable(bool preferWindowless) {
     const wchar_t* fallbackName = L"python.exe";
 
     auto searchInPath = [](const wchar_t* name) -> std::wstring {
+        // 显式仅搜索系统 PATH 环境变量，避免传 nullptr 默认优先搜索当前目录导致同名劫持
+        DWORD pathLen = GetEnvironmentVariableW(L"PATH", nullptr, 0);
+        if (pathLen == 0) return L"";
+        std::wstring envPath(pathLen, L'\0');
+        DWORD got = GetEnvironmentVariableW(L"PATH", &envPath[0], pathLen);
+        if (got == 0) return L"";
+        envPath.resize(got);
         wchar_t buf[MAX_PATH * 2] = {};
-        if (SearchPathW(nullptr, name, nullptr, _countof(buf), buf, nullptr) > 0) {
+        if (SearchPathW(envPath.c_str(), name, nullptr, _countof(buf), buf, nullptr) > 0) {
             std::wstring p(buf);
             if (IsValidRealPythonExe(p)) return p;
         }

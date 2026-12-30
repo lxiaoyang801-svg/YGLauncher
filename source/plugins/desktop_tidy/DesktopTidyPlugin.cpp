@@ -12,7 +12,10 @@
 #include <wrl/client.h>
 
 #include <algorithm>
+#include <atomic>
+#include <mutex>
 #include <string>
+#include <thread>
 #include <unordered_map>
 #include <unordered_set>
 #include <vector>
@@ -23,10 +26,19 @@ namespace {
 
 // ==================== 全局状态 ====================
 
+HINSTANCE g_hInst = nullptr;
 SonicHostAPI g_host = {};
 std::wstring g_dataDir;
 HWND g_workerHwnd = nullptr;
 HWND g_toastHwnd = nullptr;
+
+std::atomic<bool> g_tidyBusy{ false };
+HANDLE g_cancelEvent = nullptr;
+std::thread g_tidyThread;
+
+constexpr const wchar_t* kToastWndCls  = L"YGDesktopTidyToastWnd";
+constexpr const wchar_t* kWorkerWndCls = L"YGDesktopTidyWorkerWnd";
+constexpr UINT kMsgTidyDone = WM_APP + 260;
 
 bool g_isDark = false;
 uint8_t g_alpha = 255;
@@ -72,6 +84,16 @@ struct TidyState {
 };
 
 std::vector<IconPosItem> g_pendingRestorePositions;
+
+struct PendingTidyUiResult {
+    std::wstring title;
+    std::wstring detail;
+    bool isHiddenState = false;
+    bool scheduleRestorePos = false;
+    std::vector<IconPosItem> restorePositions;
+};
+std::mutex g_uiResultMutex;
+PendingTidyUiResult g_uiResult;
 
 // ==================== 基础工具函数 ====================
 
@@ -202,7 +224,12 @@ bool RunElevatedSelfHelper(const std::wstring& args) {
         return false; // 用户取消 UAC 或执行失败
     }
     if (sei.hProcess) {
-        WaitForSingleObject(sei.hProcess, 15000);
+        if (g_cancelEvent) {
+            HANDLE waits[2] = { g_cancelEvent, sei.hProcess };
+            WaitForMultipleObjects(2, waits, FALSE, 15000);
+        } else {
+            WaitForSingleObject(sei.hProcess, 15000);
+        }
         CloseHandle(sei.hProcess);
     }
     return true;
@@ -775,14 +802,13 @@ void ShowToast(const std::wstring& title, const std::wstring& detail, bool isHid
     g_toastDetail = detail;
     g_toastIsHiddenState = isHiddenState;
 
-    const wchar_t* kCls = L"YGDesktopTidyToastWnd";
     WNDCLASSEXW wc = {};
     wc.cbSize = sizeof(wc);
-    if (!GetClassInfoExW(GetModuleHandleW(nullptr), kCls, &wc)) {
+    if (!GetClassInfoExW(g_hInst, kToastWndCls, &wc)) {
         wc.lpfnWndProc = ToastWndProc;
-        wc.hInstance = GetModuleHandleW(nullptr);
+        wc.hInstance = g_hInst;
         wc.hCursor = LoadCursorW(nullptr, IDC_ARROW);
-        wc.lpszClassName = kCls;
+        wc.lpszClassName = kToastWndCls;
         RegisterClassExW(&wc);
     }
 
@@ -798,8 +824,8 @@ void ShowToast(const std::wstring& title, const std::wstring& detail, bool isHid
 
         g_toastHwnd = CreateWindowExW(
             WS_EX_LAYERED | WS_EX_TOOLWINDOW | WS_EX_TOPMOST | WS_EX_NOACTIVATE,
-            kCls, L"桌面整理提示", WS_POPUP,
-            x, y, wPx, hPx, nullptr, nullptr, GetModuleHandleW(nullptr), nullptr);
+            kToastWndCls, L"桌面整理提示", WS_POPUP,
+            x, y, wPx, hPx, nullptr, nullptr, g_hInst, nullptr);
         if (!g_toastHwnd) return;
 
         g_dpi = QueryDpiForHwnd(g_toastHwnd);
@@ -817,11 +843,27 @@ void ShowToast(const std::wstring& title, const std::wstring& detail, bool isHid
 
 // ==================== 核心业务：一键隐藏 / 一键恢复 ====================
 
+void PostTidyResultToUi(const std::wstring& title, const std::wstring& detail,
+                        bool isHiddenState, bool scheduleRestorePos = false,
+                        std::vector<IconPosItem> restorePositions = {}) {
+    {
+        std::lock_guard<std::mutex> lk(g_uiResultMutex);
+        g_uiResult.title = title;
+        g_uiResult.detail = detail;
+        g_uiResult.isHiddenState = isHiddenState;
+        g_uiResult.scheduleRestorePos = scheduleRestorePos;
+        g_uiResult.restorePositions = std::move(restorePositions);
+    }
+    if (g_workerHwnd && IsWindow(g_workerHwnd)) {
+        PostMessageW(g_workerHwnd, kMsgTidyDone, 0, 0);
+    }
+}
+
 void DoHideDesktop() {
     std::wstring desktopDir = GetDesktopDir();
     std::wstring publicDesktopDir = GetPublicDesktopDir();
-    if (desktopDir.empty()) {
-        ShowToast(L"桌面整理失败", L"未能定位当前用户桌面目录", false);
+    if (desktopDir.size() <= 3) {
+        PostTidyResultToUi(L"桌面整理失败", L"未能定位当前用户桌面目录", false);
         return;
     }
 
@@ -897,18 +939,19 @@ void DoHideDesktop() {
     } else if (!st.skippedItems.empty()) {
         detail += L"（跳过 " + std::to_wstring(st.skippedItems.size()) + L" 项占用）";
     }
-    ShowToast(L"桌面已整理隐藏", detail, true);
+    PostTidyResultToUi(L"桌面已整理隐藏", detail, true);
 }
 
 void DoRestoreDesktop(TidyState& st) {
     std::wstring desktopDir = !st.desktopDir.empty() ? st.desktopDir : GetDesktopDir();
     std::wstring publicDesktopDir = !st.publicDesktopDir.empty() ? st.publicDesktopDir : GetPublicDesktopDir();
-    if (desktopDir.empty() || st.vaultDir.empty()) {
+    if (desktopDir.size() <= 3 || st.vaultDir.size() <= 3 ||
+        _wcsicmp(desktopDir.c_str(), st.vaultDir.c_str()) == 0) {
         RestoreSystemDesktopIcons(st.sysIconStates);
         st.isHidden = false;
         SaveState(st);
         RefreshDesktopView(desktopDir, publicDesktopDir);
-        ShowToast(L"桌面恢复异常", L"状态路径无效，已重置状态", false);
+        PostTidyResultToUi(L"桌面恢复异常", L"状态路径无效，已重置状态", false);
         return;
     }
 
@@ -1047,16 +1090,11 @@ void DoRestoreDesktop(TidyState& st) {
         st.movedItems = remainUser;
     }
 
-    g_pendingRestorePositions = st.iconPositions;
+    std::vector<IconPosItem> restorePositions = st.iconPositions;
     if (!st.isHidden) st.iconPositions.clear();
     SaveState(st);
 
     RefreshDesktopView(desktopDir, publicDesktopDir);
-
-    // 延迟 300ms 等 Explorer 完成刷新后再通过 IFolderView 还原图标原始坐标
-    if (g_workerHwnd && IsWindow(g_workerHwnd) && !g_pendingRestorePositions.empty()) {
-        SetTimer(g_workerHwnd, kTimerRestorePos, 300, nullptr);
-    }
 
     std::wstring detail = L"已还原 " + std::to_wstring(restoredCount) + L" 项原桌面文件及系统图标";
     if (pubUacDenied) {
@@ -1064,22 +1102,45 @@ void DoRestoreDesktop(TidyState& st) {
     } else if (archivedCount > 0 && !bakFolderName.empty()) {
         detail += L" · 新增 " + std::to_wstring(archivedCount) + L" 项已归档至 " + bakFolderName;
     }
-    ShowToast(L"桌面已恢复原状", detail, false);
+    PostTidyResultToUi(L"桌面已恢复原状", detail, false, !restorePositions.empty(), std::move(restorePositions));
 }
 
 void ToggleDesktopTidy() {
-    TidyState st;
-    bool hasState = LoadState(st);
-    if (hasState && st.isHidden) {
-        DoRestoreDesktop(st);
-    } else {
-        DoHideDesktop();
-    }
+    // 防重入 + 放入工作线程执行（避免等待 UAC 期间阻塞主线程心跳被误判卡死禁用）
+    if (g_tidyBusy.exchange(true)) return;
+    if (g_tidyThread.joinable()) g_tidyThread.join();
+    g_tidyThread = std::thread([]() {
+        CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);
+        TidyState st;
+        bool hasState = LoadState(st);
+        if (hasState && st.isHidden) {
+            DoRestoreDesktop(st);
+        } else {
+            DoHideDesktop();
+        }
+        CoUninitialize();
+        g_tidyBusy.store(false);
+    });
 }
 
-// ==================== 隐藏定时器窗口（坐标延迟还原 + 30 秒空闲瘦身） ====================
+// ==================== 隐藏定时器窗口（结果回传 + 坐标延迟还原 + 30 秒空闲瘦身） ====================
 
 LRESULT CALLBACK WorkerWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
+    if (msg == kMsgTidyDone) {
+        PendingTidyUiResult res;
+        {
+            std::lock_guard<std::mutex> lk(g_uiResultMutex);
+            res = std::move(g_uiResult);
+        }
+        if (res.scheduleRestorePos && !res.restorePositions.empty()) {
+            g_pendingRestorePositions = std::move(res.restorePositions);
+            SetTimer(hwnd, kTimerRestorePos, 300, nullptr);
+        }
+        if (!res.title.empty()) {
+            ShowToast(res.title, res.detail, res.isHiddenState);
+        }
+        return 0;
+    }
     if (msg == WM_TIMER) {
         if (wParam == kTimerRestorePos) {
             KillTimer(hwnd, kTimerRestorePos);
@@ -1119,21 +1180,28 @@ BOOL WINAPI PluginOnLoad(const SonicHostAPI* host) {
         g_alpha = al;
     }
 
-    const wchar_t* kWorkerCls = L"YGDesktopTidyWorkerWnd";
+    g_cancelEvent = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+
     WNDCLASSEXW wc = {};
     wc.cbSize = sizeof(wc);
-    if (!GetClassInfoExW(GetModuleHandleW(nullptr), kWorkerCls, &wc)) {
+    if (!GetClassInfoExW(g_hInst, kWorkerWndCls, &wc)) {
         wc.lpfnWndProc = WorkerWndProc;
-        wc.hInstance = GetModuleHandleW(nullptr);
-        wc.lpszClassName = kWorkerCls;
+        wc.hInstance = g_hInst;
+        wc.lpszClassName = kWorkerWndCls;
         RegisterClassExW(&wc);
     }
-    g_workerHwnd = CreateWindowExW(0, kWorkerCls, L"", 0, 0, 0, 0, 0,
-                                   HWND_MESSAGE, nullptr, GetModuleHandleW(nullptr), nullptr);
+    g_workerHwnd = CreateWindowExW(0, kWorkerWndCls, L"", 0, 0, 0, 0, 0,
+                                   HWND_MESSAGE, nullptr, g_hInst, nullptr);
     return TRUE;
 }
 
 void WINAPI PluginOnUnload() {
+    if (g_cancelEvent) SetEvent(g_cancelEvent);
+    if (g_tidyThread.joinable()) g_tidyThread.join();
+    if (g_cancelEvent) {
+        CloseHandle(g_cancelEvent);
+        g_cancelEvent = nullptr;
+    }
     CloseToast();
     if (g_workerHwnd && IsWindow(g_workerHwnd)) {
         KillTimer(g_workerHwnd, kTimerRestorePos);
@@ -1147,6 +1215,8 @@ void WINAPI PluginOnUnload() {
     g_fmtDetail.Reset();
     g_dwriteFactory.Reset();
     g_d2dFactory.Reset();
+    UnregisterClassW(kToastWndCls, g_hInst);
+    UnregisterClassW(kWorkerWndCls, g_hInst);
 }
 
 void WINAPI PluginOnClick(HWND /*hostHwnd*/, RECT /*anchorRect*/) {
@@ -1171,11 +1241,19 @@ const SonicPluginAPI g_pluginApi = {
 
 } // namespace
 
+BOOL APIENTRY DllMain(HMODULE hModule, DWORD reason, LPVOID) {
+    if (reason == DLL_PROCESS_ATTACH) {
+        g_hInst = hModule;
+        DisableThreadLibraryCalls(hModule);
+    }
+    return TRUE;
+}
+
 extern "C" __declspec(dllexport) const SonicPluginAPI* WINAPI SonicPlugin_GetAPI() {
     return &g_pluginApi;
 }
 
-// 供 rundll32.exe 提权调用的插件内置公共桌面辅助入口（100% 插件自包含，零主程序耦合）
+// 供 rundll32.exe 提权调用的插件内置公共桌面辅助入口（100% 插件自包含，强制路径白名单校验防误用）
 extern "C" __declspec(dllexport) void CALLBACK RunTidyPublicHelperW(
     HWND /*hwnd*/, HINSTANCE /*hinst*/, LPWSTR lpszCmdLine, int /*nCmdShow*/) {
     if (!lpszCmdLine || lpszCmdLine[0] == L'\0') return;
@@ -1184,9 +1262,25 @@ extern "C" __declspec(dllexport) void CALLBACK RunTidyPublicHelperW(
     LPWSTR* argv = CommandLineToArgvW(fullCmd.c_str(), &argc);
     if (!argv) return;
 
+    auto trimSlash = [](std::wstring p) {
+        while (p.size() > 3 && (p.back() == L'\\' || p.back() == L'/')) p.pop_back();
+        return p;
+    };
+
+    // 严格路径白名单：仅允许操作真实的系统公共桌面与其对应的固定收纳目录，杜绝提权任意目录搬运
+    std::wstring expectedPubDesktop = trimSlash(GetPublicDesktopDir());
+    std::wstring expectedPubVault   = trimSlash(ResolvePublicVaultDir(expectedPubDesktop));
+    std::wstring expectedUserDesk   = trimSlash(GetDesktopDir());
+
     if (argc >= 4 && wcscmp(argv[1], L"--tidy-public-hide") == 0) {
-        std::wstring pubDesktop = argv[2];
-        std::wstring pubVault   = argv[3];
+        std::wstring pubDesktop = trimSlash(argv[2]);
+        std::wstring pubVault   = trimSlash(argv[3]);
+        if (expectedPubDesktop.empty() ||
+            _wcsicmp(pubDesktop.c_str(), expectedPubDesktop.c_str()) != 0 ||
+            _wcsicmp(pubVault.c_str(), expectedPubVault.c_str()) != 0) {
+            LocalFree(argv);
+            return;
+        }
         CreateDirectoryW(pubVault.c_str(), nullptr);
         SetFileAttributesW(pubVault.c_str(), FILE_ATTRIBUTE_HIDDEN);
 
@@ -1196,9 +1290,25 @@ extern "C" __declspec(dllexport) void CALLBACK RunTidyPublicHelperW(
             MoveFileExW(src.c_str(), dst.c_str(), 0);
         }
     } else if (argc >= 5 && wcscmp(argv[1], L"--tidy-public-restore") == 0) {
-        std::wstring pubDesktop = argv[2];
-        std::wstring pubVault   = argv[3];
-        std::wstring bakFolder  = argv[4];
+        std::wstring pubDesktop = trimSlash(argv[2]);
+        std::wstring pubVault   = trimSlash(argv[3]);
+        std::wstring bakFolder  = trimSlash(argv[4]);
+        if (expectedPubDesktop.empty() ||
+            _wcsicmp(pubDesktop.c_str(), expectedPubDesktop.c_str()) != 0 ||
+            _wcsicmp(pubVault.c_str(), expectedPubVault.c_str()) != 0) {
+            LocalFree(argv);
+            return;
+        }
+        // 归档目录（非 "-" 时）必须位于用户桌面下且以 bakdesk_ 开头、不含路径穿越
+        if (!bakFolder.empty() && bakFolder != L"-") {
+            std::wstring bakPrefix = ToLowerW(expectedUserDesk + L"\\bakdesk_");
+            std::wstring bakLow = ToLowerW(bakFolder);
+            if (expectedUserDesk.empty() ||
+                bakLow.rfind(bakPrefix, 0) != 0 ||
+                bakFolder.find(L"..") != std::wstring::npos) {
+                bakFolder = L"-";
+            }
+        }
         std::unordered_set<std::wstring> skipSet;
 
         if (argc >= 6 && argv[5][0] != L'\0') {
