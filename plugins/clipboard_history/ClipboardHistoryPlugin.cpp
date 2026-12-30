@@ -98,10 +98,12 @@ float g_scrollY = 0.0f;
 int g_hoverRow = -1;
 int g_selectedRow = 0;
 int g_hoverTab = -1;
+bool g_hoverClose = false;
 UINT g_dpi = 96;
 
 D2D1_RECT_F g_tabRects[6] = {};
 D2D1_RECT_F g_rcClearBtn = {};
+D2D1_RECT_F g_rcCloseBtn = {};
 D2D1_RECT_F g_rcMergeBtn = {};
 D2D1_RECT_F g_rcCancelMergeBtn = {};
 
@@ -842,12 +844,29 @@ bool WriteImageToClipboard(const std::wstring& imageFileName) {
     return ok;
 }
 
-void HidePopup() {
-    if (g_popupHwnd && IsWindowVisible(g_popupHwnd)) {
-        ShowWindow(g_popupHwnd, SW_HIDE);
-    }
+void ReleasePopupResources() {
     g_multiSelectedIds.clear();
-    g_thumbCache.clear(); // 隐藏即释放缩略图显存，零后台占用
+    g_thumbCache.clear(); // 释放缩略图缓存
+    g_brush.Reset();
+    g_rt.Reset();         // 释放 Direct2D RenderTarget 离屏画布
+    if (g_searchFont) {
+        DeleteObject(g_searchFont);
+        g_searchFont = nullptr;
+    }
+    g_hoverClose = false;
+    g_hoverRow = -1;
+    g_hoverTab = -1;
+}
+
+void HidePopup() {
+    HWND h = g_popupHwnd;
+    g_popupHwnd = nullptr;
+    g_searchHwnd = nullptr;
+    g_origSearchProc = nullptr;
+    ReleasePopupResources();
+    if (h && IsWindow(h)) {
+        DestroyWindow(h);
+    }
     SetProcessWorkingSetSize(GetCurrentProcess(), static_cast<SIZE_T>(-1), static_cast<SIZE_T>(-1));
     if (g_host.SetPopupActive) {
         g_host.SetPopupActive(FALSE);
@@ -987,13 +1006,26 @@ void PaintPopup(HWND hwnd) {
     std::wstring title = L"剪贴板历史 · " + std::to_wstring(g_filteredIndices.size()) + L" 条";
     g_brush->SetColor(Hex(0x1F1F1F));
     g_rt->DrawTextW(title.c_str(), static_cast<UINT32>(title.size()), g_fmtTitle.Get(),
-                    D2D1::RectF(12, 0, w - 95, kHeaderH), g_brush.Get());
+                    D2D1::RectF(12, 0, w - 122, kHeaderH), g_brush.Get());
 
     // 右上角清空/清空回收站按钮
     const wchar_t* clearLabel = (g_activeTab == FilterTab::Trash) ? L"清空回收站" : L"清空非置顶";
-    g_rcClearBtn = D2D1::RectF(w - 86, 6, w - 10, kHeaderH - 6);
+    g_rcClearBtn = D2D1::RectF(w - 116, 6, w - 40, kHeaderH - 6);
     g_brush->SetColor(Hex(0x2563EB));
     g_rt->DrawTextW(clearLabel, static_cast<UINT32>(wcslen(clearLabel)), g_fmtTab.Get(), g_rcClearBtn, g_brush.Get());
+
+    // 右上角关闭按钮 ×
+    g_rcCloseBtn = D2D1::RectF(w - 34, 5, w - 8, kHeaderH - 5);
+    if (g_hoverClose) {
+        g_brush->SetColor(Hex(0xFEE2E2));
+        g_rt->FillRoundedRectangle(D2D1::RoundedRect(g_rcCloseBtn, 5.0f, 5.0f), g_brush.Get());
+    }
+    float cx = (g_rcCloseBtn.left + g_rcCloseBtn.right) * 0.5f;
+    float cy = (g_rcCloseBtn.top + g_rcCloseBtn.bottom) * 0.5f;
+    float cr = 4.5f;
+    g_brush->SetColor(Hex(g_hoverClose ? 0xDC2626 : 0x666666));
+    g_rt->DrawLine(D2D1::Point2F(cx - cr, cy - cr), D2D1::Point2F(cx + cr, cy + cr), g_brush.Get(), 1.4f);
+    g_rt->DrawLine(D2D1::Point2F(cx + cr, cy - cr), D2D1::Point2F(cx - cr, cy + cr), g_brush.Get(), 1.4f);
 
     // 2. 分类标签栏（Tools3000 风格）
     const wchar_t* tabLabels[6] = { L"全部", L"文本", L"图片", L"文件", L"置顶", L"回收站" };
@@ -1206,7 +1238,9 @@ LRESULT CALLBACK PopupWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam)
         ScreenToClient(hwnd, &pt);
         float xDip = PxToDip(static_cast<float>(pt.x));
         float yDip = PxToDip(static_cast<float>(pt.y));
-        if (yDip >= 0.0f && yDip <= kHeaderH && !PtInD2DRect(xDip, yDip, g_rcClearBtn)) {
+        if (yDip >= 0.0f && yDip <= kHeaderH &&
+            !PtInD2DRect(xDip, yDip, g_rcClearBtn) &&
+            !PtInD2DRect(xDip, yDip, g_rcCloseBtn)) {
             return HTCAPTION;
         }
         return HTCLIENT;
@@ -1224,6 +1258,7 @@ LRESULT CALLBACK PopupWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam)
         float hDip = PxToDip(static_cast<float>(rc.bottom - rc.top));
         float listBottom = g_multiSelectedIds.size() >= 2 ? (hDip - kMergeBarH) : hDip;
 
+        bool newClose = PtInD2DRect(xDip, yDip, g_rcCloseBtn);
         int newTab = -1;
         for (int i = 0; i < 6; ++i) {
             if (PtInD2DRect(xDip, yDip, g_tabRects[i])) { newTab = i; break; }
@@ -1235,9 +1270,10 @@ LRESULT CALLBACK PopupWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam)
                 newHover = row;
             }
         }
-        if (newHover != g_hoverRow || newTab != g_hoverTab) {
+        if (newHover != g_hoverRow || newTab != g_hoverTab || newClose != g_hoverClose) {
             g_hoverRow = newHover;
             g_hoverTab = newTab;
+            g_hoverClose = newClose;
             InvalidateRect(hwnd, nullptr, FALSE);
         }
         return 0;
@@ -1249,6 +1285,12 @@ LRESULT CALLBACK PopupWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam)
         GetClientRect(hwnd, &rc);
         float hDip = PxToDip(static_cast<float>(rc.bottom - rc.top));
         float listBottom = g_multiSelectedIds.size() >= 2 ? (hDip - kMergeBarH) : hDip;
+
+        // 0. 右上角关闭按钮（直接销毁窗口释放渲染资源）
+        if (PtInD2DRect(xDip, yDip, g_rcCloseBtn)) {
+            HidePopup();
+            return 0;
+        }
 
         // 1. 右上角清空按钮
         if (PtInD2DRect(xDip, yDip, g_rcClearBtn)) {
@@ -1463,9 +1505,18 @@ LRESULT CALLBACK PopupWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam)
         InvalidateRect(hwnd, nullptr, FALSE);
         return 0;
     }
-    case WM_ACTIVATE:
-        if (LOWORD(wParam) == WA_INACTIVE) {
-            HidePopup();
+    case WM_CLOSE:
+        HidePopup();
+        return 0;
+    case WM_DESTROY:
+        if (hwnd == g_popupHwnd) {
+            g_popupHwnd = nullptr;
+            g_searchHwnd = nullptr;
+            g_origSearchProc = nullptr;
+            ReleasePopupResources();
+            if (g_host.SetPopupActive) {
+                g_host.SetPopupActive(FALSE);
+            }
         }
         return 0;
     }
