@@ -233,29 +233,17 @@ void FileIndexEngine::Stop() {
     m_isIndexing.store(false);
 }
 
-bool FileIndexEngine::SwitchSnapshot(const std::wstring& snapshotPath, bool adminMode) {
+void FileIndexEngine::SwitchSnapshotAsync(const std::wstring& snapshotPath,
+                                          bool adminMode,
+                                          std::function<void(bool loaded)> onSwitchDone) {
     {
         std::lock_guard<std::mutex> lk(m_pathMutex);
         m_snapshotPath = snapshotPath;
+        m_onSwitchDone = std::move(onSwitchDone);
     }
     m_adminMode.store(adminMode);
-
-    IndexData snap;
-    if (!snapshotPath.empty() && LoadSnapshot(snap, snapshotPath) && !snap.entries.empty()) {
-        {
-            std::lock_guard<std::mutex> lk(m_dataMutex);
-            m_data = std::move(snap);
-        }
-        if (!m_stopFlag.load() && m_onUpdated) m_onUpdated();
-        return true;
-    }
-    // 目标模式尚无快照，清空当前内存数据等待该模式建索，避免残留旧模式数据显示混淆
-    {
-        std::lock_guard<std::mutex> lk(m_dataMutex);
-        m_data = {};
-    }
-    if (!m_stopFlag.load() && m_onUpdated) m_onUpdated();
-    return false;
+    m_switchRequested.store(true);
+    if (m_wakeEvent) SetEvent(m_wakeEvent);
 }
 
 void FileIndexEngine::RebuildAsync() {
@@ -303,9 +291,9 @@ IndexStatus FileIndexEngine::GetStatus() const {
     if (st.isIndexing) {
         st.statusText = st.totalEntries > 0
             ? (L"后台刷新索引中...（已就绪 " + std::to_wstring(st.totalEntries) + L" 项）")
-            : L"正在建立全盘文件索引...";
+            : L"正在加载/建立文件索引...";
     } else {
-        st.statusText = std::wstring(st.usedMft ? L"NTFS MFT + USN 实时索引 · " : L"目录快照 + 实时监听 · ") +
+        st.statusText = std::wstring(st.usedMft ? L"NTFS MFT 全盘索引 + 实时监听 · " : L"目录快照 + 实时监听 · ") +
                         std::to_wstring(st.totalEntries) + L" 项";
     }
     return st;
@@ -466,20 +454,62 @@ void FileIndexEngine::WorkerMain(bool loadSnapshotFirst) {
         if (!m_stopFlag.load() && m_onUpdated) m_onUpdated();
     };
 
+    auto runSwitch = [&]() {
+        if (m_stopFlag.load()) return;
+        std::wstring targetPath;
+        std::function<void(bool)> doneCb;
+        {
+            std::lock_guard<std::mutex> lk(m_pathMutex);
+            targetPath = m_snapshotPath;
+            doneCb = std::move(m_onSwitchDone);
+        }
+        bool targetAdmin = m_adminMode.load();
+        m_isIndexing.store(true);
+        if (m_onUpdated) m_onUpdated();
+
+        IndexData snap;
+        bool loaded = (!targetPath.empty() && LoadSnapshot(snap, targetPath) && !snap.entries.empty());
+        // 若加载期间用户又切换了模式，丢弃过期结果等下一次循环处理
+        if (m_adminMode.load() == targetAdmin && !m_stopFlag.load()) {
+            {
+                std::lock_guard<std::mutex> lk(m_dataMutex);
+                m_data = loaded ? std::move(snap) : IndexData{};
+            }
+            m_isIndexing.store(false);
+            if (m_onUpdated) m_onUpdated();
+            if (doneCb) doneCb(loaded);
+            if (!loaded && !targetAdmin) {
+                // 普通模式尚无快照，后台自动建一次
+                runBuild();
+            }
+        } else {
+            m_isIndexing.store(false);
+        }
+    };
+
     // 普通模式且无快照时立即建索；管理员模式若无快照由用户打开窗口或勾选时按需提权建索（开机绝不擅自弹 UAC）
     if (!hadSnapshot && !m_adminMode.load()) {
         runBuild();
     } else if (!m_adminMode.load() && m_wakeEvent) {
         DWORD waitRes = WaitForSingleObject(m_wakeEvent, 3000);
-        if (!m_stopFlag.load() && (waitRes == WAIT_TIMEOUT || m_rebuildRequested.exchange(false))) {
-            runBuild();
+        if (!m_stopFlag.load()) {
+            if (m_switchRequested.exchange(false)) {
+                runSwitch();
+            } else if (waitRes == WAIT_TIMEOUT || m_rebuildRequested.exchange(false)) {
+                runBuild();
+            }
         }
     }
 
-    // 常驻等待手动重建指令；普通模式每 10 分钟静默刷新，管理员 MFT 快照模式仅靠实时目录监听维护（不降级覆盖）
+    // 常驻等待切换/重建指令；普通模式每 10 分钟静默刷新，管理员 MFT 快照模式仅靠实时目录监听维护（不降级覆盖）
     int idleTicks = 0;
     while (!m_stopFlag.load()) {
         if (!m_wakeEvent) break;
+        if (m_switchRequested.exchange(false)) {
+            runSwitch();
+            idleTicks = 0;
+            continue;
+        }
         bool hasUsn = false;
         {
             std::lock_guard<std::mutex> lk(m_dataMutex);
@@ -488,7 +518,10 @@ void FileIndexEngine::WorkerMain(bool loadSnapshotFirst) {
         DWORD waitMs = hasUsn ? 2000 : (10 * 60 * 1000);
         DWORD wr = WaitForSingleObject(m_wakeEvent, waitMs);
         if (m_stopFlag.load()) break;
-        if (wr == WAIT_OBJECT_0 && m_rebuildRequested.exchange(false)) {
+        if (m_switchRequested.exchange(false)) {
+            runSwitch();
+            idleTicks = 0;
+        } else if (wr == WAIT_OBJECT_0 && m_rebuildRequested.exchange(false)) {
             runBuild();
             idleTicks = 0;
         } else if (wr == WAIT_TIMEOUT) {

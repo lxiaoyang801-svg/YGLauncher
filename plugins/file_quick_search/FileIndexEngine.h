@@ -72,8 +72,11 @@ public:
     // 启动索引引擎（立即返回，后台加载对应模式快照；adminMode=true 时不自动用普通遍历覆盖 MFT 快照）
     void Start(const std::wstring& snapshotPath, bool adminMode, std::function<void()> onIndexUpdated);
 
-    // 切换索引模式与对应快照文件：若目标快照已存在则瞬间载入返回 true（无需重建），否则返回 false
-    bool SwitchSnapshot(const std::wstring& snapshotPath, bool adminMode);
+    // 异步切换索引模式与对应快照文件（0 阻塞 UI 线程）：
+    // 若目标快照已存在则后台秒切载入并回调 onSwitchDone(true)；若尚无快照则回调 onSwitchDone(false)
+    void SwitchSnapshotAsync(const std::wstring& snapshotPath,
+                             bool adminMode,
+                             std::function<void(bool loaded)> onSwitchDone = nullptr);
 
     // 停止所有后台线程（OnUnload 时必须同步完成，防止热重载野线程崩溃）
     void Stop();
@@ -169,7 +172,9 @@ private:
 
     mutable std::mutex m_pathMutex;
     std::wstring m_snapshotPath;
+    std::function<void(bool)> m_onSwitchDone;
     std::atomic<bool> m_adminMode{ false };
+    std::atomic<bool> m_switchRequested{ false };
     std::wstring m_runCountPath;
     std::vector<std::wstring> m_userPriorityDirs; // 桌面/下载/文档路径前缀
     std::function<void()> m_onUpdated;

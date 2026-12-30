@@ -1384,18 +1384,19 @@ LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) 
                     CloseHandle(hPref);
                 }
             }
-            // 双快照秒切：若目标模式已有快照直接瞬间切换（不重建、不弹 UAC）；仅当尚无快照时才首次建索
+            // 方案 1：后台异步秒切对应模式快照（0 阻塞 UI、不弹 UAC）；仅当管理员模式尚无缓存快照时才首次申请 UAC 建索
             if (g_useAdminMft) {
-                bool loaded = g_engine.SwitchSnapshot(GetMftSnapshotPath(), true);
-                if (!loaded) {
-                    g_adminMftTriggeredThisSession = true;
-                    PostMessageW(hwnd, WM_APP + 219, 0, 0);
-                }
+                g_engine.SwitchSnapshotAsync(GetMftSnapshotPath(), true, [](bool loaded) {
+                    if (!loaded && g_useAdminMft) {
+                        HWND h = g_hwnd;
+                        if (h && IsWindow(h)) {
+                            g_adminMftTriggeredThisSession = true;
+                            PostMessageW(h, WM_APP + 219, 0, 0);
+                        }
+                    }
+                });
             } else {
-                bool loaded = g_engine.SwitchSnapshot(GetNormalSnapshotPath(), false);
-                if (!loaded) {
-                    g_engine.RebuildAsync();
-                }
+                g_engine.SwitchSnapshotAsync(GetNormalSnapshotPath(), false, nullptr);
             }
             InvalidateRect(hwnd, nullptr, FALSE);
             return 0;
