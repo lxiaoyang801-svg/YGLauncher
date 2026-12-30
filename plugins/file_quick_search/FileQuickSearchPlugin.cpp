@@ -710,7 +710,7 @@ void PaintWindow(HWND hwnd) {
     g_rt->DrawLine(D2D1::Point2F(0, kTitleH - 0.5f), D2D1::Point2F(w, kTitleH - 0.5f), g_brush.Get(), 1.0f);
 
     g_rcModeFile = D2D1::RectF(12, 6, 98, kTitleH - 6);
-    g_rcModeDoc = D2D1::RectF(104, 6, 198, kTitleH - 6);
+    g_rcModeDoc = D2D1::RectF(104, 6, 212, kTitleH - 6);
     bool isFileMode = (g_mode == SearchMode::FileName);
     g_brush->SetColor(Hex(isFileMode ? pal.tabActiveBg : pal.headerBg));
     g_rt->FillRoundedRectangle(D2D1::RoundedRect(g_rcModeFile, 6, 6), g_brush.Get());
@@ -720,11 +720,11 @@ void PaintWindow(HWND hwnd) {
     g_brush->SetColor(Hex(!isFileMode ? pal.tabActiveBg : pal.headerBg));
     g_rt->FillRoundedRectangle(D2D1::RoundedRect(g_rcModeDoc, 6, 6), g_brush.Get());
     g_brush->SetColor(Hex(!isFileMode ? pal.accent : pal.textMuted));
-    g_rt->DrawTextW(L"文档内容搜", 5, g_fmtCenter.Get(), g_rcModeDoc, g_brush.Get());
+    g_rt->DrawTextW(L"文档内容快搜", 6, g_fmtCenter.Get(), g_rcModeDoc, g_brush.Get());
 
     // 文件对话框快跳状态徽章
     if (g_targetFileDialog && IsWindow(g_targetFileDialog)) {
-        D2D1_RECT_F badge = D2D1::RectF(208, 7, 360, kTitleH - 7);
+        D2D1_RECT_F badge = D2D1::RectF(220, 7, 372, kTitleH - 7);
         g_brush->SetColor(Hex(pal.tabActiveBg));
         g_rt->FillRoundedRectangle(D2D1::RoundedRect(badge, 5, 5), g_brush.Get());
         g_brush->SetColor(Hex(pal.accent));
