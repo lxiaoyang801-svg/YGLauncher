@@ -654,4 +654,32 @@ bool ShellHelper::SetAutoStart(bool enable) {
     return res == ERROR_SUCCESS;
 }
 
+bool ShellHelper::IsProcessElevated() {
+    HANDLE hToken = nullptr;
+    if (!OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &hToken)) {
+        return false;
+    }
+    TOKEN_ELEVATION elev = {};
+    DWORD retLen = 0;
+    bool elevated = false;
+    if (GetTokenInformation(hToken, TokenElevation, &elev, sizeof(elev), &retLen)) {
+        elevated = (elev.TokenIsElevated != 0);
+    }
+    CloseHandle(hToken);
+    return elevated;
+}
+
+bool ShellHelper::RelaunchAsAdmin(const std::wstring& extraArgs) {
+    std::wstring exe = GetExePath();
+    SHELLEXECUTEINFOW sei = {};
+    sei.cbSize = sizeof(sei);
+    sei.fMask = SEE_MASK_NOASYNC;
+    sei.lpVerb = L"runas";
+    sei.lpFile = exe.c_str();
+    sei.lpParameters = extraArgs.empty() ? nullptr : extraArgs.c_str();
+    sei.lpDirectory = GetExeDir().c_str();
+    sei.nShow = SW_SHOWNORMAL;
+    return ShellExecuteExW(&sei) == TRUE;
+}
+
 } // namespace sonic

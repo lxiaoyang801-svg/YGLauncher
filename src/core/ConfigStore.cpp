@@ -297,6 +297,7 @@ bool ConfigStore::LoadFromFile(const std::wstring& filePath, AppConfig& outConfi
     AppConfig cfg;
     cfg.toggleHotkey.modifiers = static_cast<uint32_t>(root.getInt("toggleHotkeyMods", MOD_ALT));
     cfg.toggleHotkey.vk = static_cast<uint32_t>(root.getInt("toggleHotkeyVk", VK_SPACE));
+    cfg.runAsAdmin = root.getBool("runAsAdmin", true);
     cfg.alwaysOnTop = root.getBool("alwaysOnTop", true);
     cfg.hideOnFullscreen = root.getBool("hideOnFullscreen", true);
     cfg.autoDockHide = root.getBool("autoDockHide", true);
@@ -449,6 +450,7 @@ bool ConfigStore::SaveToFileAtomic(const std::wstring& filePath, const AppConfig
     oss << "{\n";
     oss << "  \"toggleHotkeyMods\": " << config.toggleHotkey.modifiers << ",\n";
     oss << "  \"toggleHotkeyVk\": " << config.toggleHotkey.vk << ",\n";
+    oss << "  \"runAsAdmin\": " << (config.runAsAdmin ? "true" : "false") << ",\n";
     oss << "  \"alwaysOnTop\": " << (config.alwaysOnTop ? "true" : "false") << ",\n";
     oss << "  \"hideOnFullscreen\": " << (config.hideOnFullscreen ? "true" : "false") << ",\n";
     oss << "  \"autoDockHide\": " << (config.autoDockHide ? "true" : "false") << ",\n";

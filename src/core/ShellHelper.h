@@ -65,9 +65,11 @@ public:
     static std::string WideToUtf8(const std::wstring& wide);
     static std::wstring Utf8ToWide(const std::string& utf8);
 
-    // 开机自启
+    // 开机自启与管理员权限
     static bool IsAutoStartEnabled();
     static bool SetAutoStart(bool enable);
+    static bool IsProcessElevated();
+    static bool RelaunchAsAdmin(const std::wstring& extraArgs = L"");
 };
 
 } // namespace sonic
