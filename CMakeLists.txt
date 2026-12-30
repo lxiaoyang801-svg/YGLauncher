@@ -72,6 +72,9 @@ endif()
 # 内置剪贴板历史 DLL 插件
 add_subdirectory(plugins/clipboard_history)
 
+# 内置文件快搜 DLL 插件（NTFS MFT / 目录缓存双引擎）
+add_subdirectory(plugins/file_quick_search)
+
 # 故障隔离压测插件（默认关闭，需要压测时传入 -DYG_BUILD_FAULT_TEST=ON）
 option(YG_BUILD_FAULT_TEST "Build fault isolation test plugin" OFF)
 if(YG_BUILD_FAULT_TEST)

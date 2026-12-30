@@ -1,0 +1,145 @@
+#pragma once
+
+#include <windows.h>
+#include <atomic>
+#include <cstdint>
+#include <functional>
+#include <mutex>
+#include <string>
+#include <thread>
+#include <vector>
+
+namespace fqs {
+
+enum class FileCategory : uint8_t {
+    Other = 0,
+    Document = 1,
+    Image = 2,
+    Video = 3,
+    Archive = 4,
+    Program = 5
+};
+
+enum class FilterMode : int {
+    All = 0,
+    FileOnly = 1,
+    FolderOnly = 2,
+    Document = 3,
+    Image = 4,
+    Video = 5,
+    Archive = 6,
+    Program = 7
+};
+
+enum class SortColumn : int {
+    Name = 0,
+    Path = 1,
+    Size = 2,
+    Modified = 3
+};
+
+struct SearchHit {
+    uint32_t entryIdx = 0;
+    std::wstring name;
+    std::wstring dirPath;
+    std::wstring fullPath;
+    bool isDir = false;
+    FileCategory category = FileCategory::Other;
+    int score = 0;
+
+    // 懒加载元数据（仅对当前可见行或排序时按需读取）
+    bool metaLoaded = false;
+    uint64_t fileSize = 0;
+    FILETIME lastWriteTime = {};
+    std::wstring sizeText;
+    std::wstring timeText;
+};
+
+struct IndexStatus {
+    bool isIndexing = false;
+    bool usedMft = false;
+    size_t totalEntries = 0;
+    size_t indexedVolumes = 0;
+    std::wstring statusText;
+};
+
+class FileIndexEngine {
+public:
+    FileIndexEngine();
+    ~FileIndexEngine();
+
+    // 启动索引引擎（立即返回，后台加载快照并增量/全量建索引）
+    void Start(const std::wstring& snapshotPath, std::function<void()> onIndexUpdated);
+
+    // 停止所有后台线程（OnUnload 时必须同步完成，防止热重载野线程崩溃）
+    void Stop();
+
+    // 手动触发全量重建索引
+    void RebuildAsync();
+
+    // 毫秒级检索（线程安全，支持并发取消令牌）
+    void Search(const std::wstring& rawQuery,
+                FilterMode filter,
+                bool useRegex,
+                uint64_t generation,
+                const std::atomic<uint64_t>& latestGen,
+                std::vector<SearchHit>& outHits,
+                double& outElapsedMs,
+                size_t maxResults = 1500) const;
+
+    // 按需填充可见行的文件大小与修改时间
+    static void EnsureHitMetadata(SearchHit& hit);
+
+    // 格式化文件大小与时间
+    static std::wstring FormatFileSize(uint64_t bytes);
+    static std::wstring FormatFileTime(const FILETIME& ft);
+
+    IndexStatus GetStatus() const;
+
+private:
+    struct Entry {
+        uint32_t dirIdx = 0;
+        uint32_t nameOffset = 0;
+        uint16_t nameLen = 0;
+        uint8_t flags = 0; // bit0: isDir, bit1..3: FileCategory
+        uint8_t driveIdx = 0;
+
+        bool IsDir() const { return (flags & 1u) != 0; }
+        FileCategory Category() const { return static_cast<FileCategory>((flags >> 1) & 0x07u); }
+    };
+
+    struct IndexData {
+        std::vector<std::wstring> dirs;
+        std::vector<wchar_t> namePool;
+        std::vector<wchar_t> nameLowerPool;
+        std::vector<Entry> entries;
+        bool usedMft = false;
+        size_t volumeCount = 0;
+    };
+
+    void WorkerMain(bool loadSnapshotFirst);
+    bool BuildAllVolumes(IndexData& outData);
+    bool TryIndexVolumeMft(wchar_t driveLetter, IndexData& outData);
+    void IndexVolumeWalk(wchar_t driveLetter, IndexData& outData);
+    bool SaveSnapshot(const IndexData& data) const;
+    bool LoadSnapshot(IndexData& outData) const;
+
+    static FileCategory ClassifyExtension(const wchar_t* name, size_t len);
+    static bool ShouldSkipDirName(const wchar_t* name);
+    static bool WildcardMatch(const wchar_t* pat, size_t patLen, const wchar_t* str, size_t strLen);
+    static std::wstring ToLowerFast(const std::wstring& s);
+
+    std::wstring m_snapshotPath;
+    std::function<void()> m_onUpdated;
+
+    mutable std::mutex m_dataMutex;
+    IndexData m_data;
+
+    std::atomic<bool> m_stopFlag{ false };
+    std::atomic<bool> m_isIndexing{ false };
+    std::atomic<bool> m_rebuildRequested{ false };
+    HANDLE m_wakeEvent = nullptr;
+    std::thread m_worker;
+};
+
+} // namespace fqs

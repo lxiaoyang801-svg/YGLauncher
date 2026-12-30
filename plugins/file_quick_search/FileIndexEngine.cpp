@@ -1,0 +1,816 @@
+#include "FileIndexEngine.h"
+
+#include <winioctl.h>
+#include <algorithm>
+#include <chrono>
+#include <cwctype>
+#include <regex>
+#include <sstream>
+#include <unordered_map>
+
+namespace fqs {
+
+namespace {
+
+constexpr uint32_t kSnapshotMagic = 0x53514659; // "YFQS"
+constexpr uint32_t kSnapshotVersion = 1;
+constexpr size_t kMaxWalkEntriesPerDrive = 350000;
+
+inline wchar_t FastLowerW(wchar_t c) {
+    if (c >= L'A' && c <= L'Z') return static_cast<wchar_t>(c + (L'a' - L'A'));
+    return c;
+}
+
+bool ContainsLower(const wchar_t* hay, size_t hayLen, const wchar_t* needle, size_t needleLen) {
+    if (needleLen == 0) return true;
+    if (needleLen > hayLen) return false;
+    wchar_t first = needle[0];
+    size_t limit = hayLen - needleLen;
+    for (size_t i = 0; i <= limit; ++i) {
+        if (hay[i] == first) {
+            if (needleLen == 1 || wmemcmp(hay + i + 1, needle + 1, needleLen - 1) == 0) {
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
+} // namespace
+
+FileIndexEngine::FileIndexEngine() {
+    m_wakeEvent = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+}
+
+FileIndexEngine::~FileIndexEngine() {
+    Stop();
+    if (m_wakeEvent) {
+        CloseHandle(m_wakeEvent);
+        m_wakeEvent = nullptr;
+    }
+}
+
+void FileIndexEngine::Start(const std::wstring& snapshotPath, std::function<void()> onIndexUpdated) {
+    Stop();
+    m_snapshotPath = snapshotPath;
+    m_onUpdated = std::move(onIndexUpdated);
+    m_stopFlag.store(false);
+    m_rebuildRequested.store(false);
+    if (m_wakeEvent) ResetEvent(m_wakeEvent);
+    m_worker = std::thread(&FileIndexEngine::WorkerMain, this, true);
+}
+
+void FileIndexEngine::Stop() {
+    m_stopFlag.store(true);
+    if (m_wakeEvent) SetEvent(m_wakeEvent);
+    if (m_worker.joinable()) {
+        m_worker.join();
+    }
+    m_isIndexing.store(false);
+}
+
+void FileIndexEngine::RebuildAsync() {
+    m_rebuildRequested.store(true);
+    if (m_wakeEvent) SetEvent(m_wakeEvent);
+}
+
+IndexStatus FileIndexEngine::GetStatus() const {
+    IndexStatus st;
+    st.isIndexing = m_isIndexing.load();
+    std::lock_guard<std::mutex> lk(m_dataMutex);
+    st.usedMft = m_data.usedMft;
+    st.totalEntries = m_data.entries.size();
+    st.indexedVolumes = m_data.volumeCount;
+    if (st.isIndexing) {
+        st.statusText = st.totalEntries > 0
+            ? (L"后台刷新索引中...（已就绪 " + std::to_wstring(st.totalEntries) + L" 项）")
+            : L"正在建立全盘文件索引...";
+    } else {
+        st.statusText = std::wstring(st.usedMft ? L"NTFS MFT 极速索引 · " : L"目录快照索引 · ") +
+                        std::to_wstring(st.totalEntries) + L" 个文件/文件夹";
+    }
+    return st;
+}
+
+std::wstring FileIndexEngine::ToLowerFast(const std::wstring& s) {
+    std::wstring out;
+    out.resize(s.size());
+    for (size_t i = 0; i < s.size(); ++i) {
+        out[i] = FastLowerW(s[i]);
+    }
+    return out;
+}
+
+FileCategory FileIndexEngine::ClassifyExtension(const wchar_t* name, size_t len) {
+    size_t dot = len;
+    for (size_t i = len; i > 0; --i) {
+        if (name[i - 1] == L'.') { dot = i - 1; break; }
+    }
+    if (dot >= len || len - dot > 10) return FileCategory::Other;
+
+    wchar_t ext[12] = {};
+    size_t extLen = len - dot - 1;
+    for (size_t i = 0; i < extLen; ++i) {
+        ext[i] = FastLowerW(name[dot + 1 + i]);
+    }
+    ext[extLen] = L'\0';
+
+    auto eq = [&](const wchar_t* s) { return wcscmp(ext, s) == 0; };
+
+    if (eq(L"exe") || eq(L"msi") || eq(L"bat") || eq(L"cmd") || eq(L"lnk") || eq(L"com") || eq(L"ps1")) {
+        return FileCategory::Program;
+    }
+    if (eq(L"doc") || eq(L"docx") || eq(L"xls") || eq(L"xlsx") || eq(L"ppt") || eq(L"pptx") ||
+        eq(L"pdf") || eq(L"txt") || eq(L"md") || eq(L"wps") || eq(L"et") || eq(L"dps") ||
+        eq(L"csv") || eq(L"json") || eq(L"xml") || eq(L"ini") || eq(L"log") || eq(L"rtf") ||
+        eq(L"cpp") || eq(L"h") || eq(L"hpp") || eq(L"c") || eq(L"py") || eq(L"js") || eq(L"ts")) {
+        return FileCategory::Document;
+    }
+    if (eq(L"png") || eq(L"jpg") || eq(L"jpeg") || eq(L"bmp") || eq(L"gif") || eq(L"webp") ||
+        eq(L"ico") || eq(L"svg") || eq(L"tif") || eq(L"tiff") || eq(L"psd") || eq(L"heic")) {
+        return FileCategory::Image;
+    }
+    if (eq(L"mp4") || eq(L"mkv") || eq(L"avi") || eq(L"mov") || eq(L"wmv") || eq(L"flv") ||
+        eq(L"webm") || eq(L"m4v") || eq(L"ts") || eq(L"mp3") || eq(L"wav") || eq(L"flac")) {
+        return FileCategory::Video;
+    }
+    if (eq(L"zip") || eq(L"rar") || eq(L"7z") || eq(L"tar") || eq(L"gz") || eq(L"bz2") ||
+        eq(L"xz") || eq(L"iso") || eq(L"cab")) {
+        return FileCategory::Archive;
+    }
+    return FileCategory::Other;
+}
+
+bool FileIndexEngine::ShouldSkipDirName(const wchar_t* name) {
+    if (!name || !name[0]) return true;
+    if (name[0] == L'$') return true; // $Recycle.Bin, $Windows.~BT, etc.
+    if (_wcsicmp(name, L"System Volume Information") == 0) return true;
+    if (_wcsicmp(name, L"WinSxS") == 0) return true;
+    if (_wcsicmp(name, L"Installer") == 0) return true;
+    if (_wcsicmp(name, L"node_modules") == 0) return true;
+    if (_wcsicmp(name, L".git") == 0) return true;
+    if (_wcsicmp(name, L"__pycache__") == 0) return true;
+    if (_wcsicmp(name, L"Temp") == 0) return true;
+    if (_wcsicmp(name, L"Cache") == 0) return true;
+    if (_wcsicmp(name, L"Code Cache") == 0) return true;
+    return false;
+}
+
+bool FileIndexEngine::WildcardMatch(const wchar_t* pat, size_t patLen, const wchar_t* str, size_t strLen) {
+    size_t p = 0, s = 0;
+    size_t starIdx = std::wstring::npos;
+    size_t matchIdx = 0;
+    while (s < strLen) {
+        if (p < patLen && (pat[p] == L'?' || pat[p] == str[s])) {
+            ++p;
+            ++s;
+        } else if (p < patLen && pat[p] == L'*') {
+            starIdx = p++;
+            matchIdx = s;
+        } else if (starIdx != std::wstring::npos) {
+            p = starIdx + 1;
+            s = ++matchIdx;
+        } else {
+            return false;
+        }
+    }
+    while (p < patLen && pat[p] == L'*') ++p;
+    return p == patLen;
+}
+
+void FileIndexEngine::WorkerMain(bool loadSnapshotFirst) {
+    SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
+
+    bool hadSnapshot = false;
+    if (loadSnapshotFirst && !m_snapshotPath.empty()) {
+        IndexData snap;
+        if (LoadSnapshot(snap) && !snap.entries.empty()) {
+            {
+                std::lock_guard<std::mutex> lk(m_dataMutex);
+                m_data = std::move(snap);
+            }
+            hadSnapshot = true;
+            if (m_onUpdated) m_onUpdated();
+        }
+    }
+
+    auto runBuild = [&]() {
+        if (m_stopFlag.load()) return;
+        m_isIndexing.store(true);
+        if (m_onUpdated) m_onUpdated();
+
+        IndexData fresh;
+        if (BuildAllVolumes(fresh) && !m_stopFlag.load()) {
+            SaveSnapshot(fresh);
+            {
+                std::lock_guard<std::mutex> lk(m_dataMutex);
+                m_data = std::move(fresh);
+            }
+        }
+        m_isIndexing.store(false);
+        if (!m_stopFlag.load() && m_onUpdated) m_onUpdated();
+    };
+
+    // 如果没有快照，立刻建索；已有快照则稍等 3 秒再后台静默刷新，不抢占开机 I/O
+    if (!hadSnapshot) {
+        runBuild();
+    } else if (m_wakeEvent) {
+        DWORD waitRes = WaitForSingleObject(m_wakeEvent, 3000);
+        if (!m_stopFlag.load() && (waitRes == WAIT_TIMEOUT || m_rebuildRequested.exchange(false))) {
+            runBuild();
+        }
+    }
+
+    // 常驻等待手动重建指令（每 10 分钟静默增量/刷新一次，平时 0 CPU）
+    while (!m_stopFlag.load()) {
+        if (!m_wakeEvent) break;
+        DWORD wr = WaitForSingleObject(m_wakeEvent, 10 * 60 * 1000);
+        if (m_stopFlag.load()) break;
+        if (wr == WAIT_OBJECT_0 && m_rebuildRequested.exchange(false)) {
+            runBuild();
+        } else if (wr == WAIT_TIMEOUT) {
+            runBuild();
+        }
+    }
+}
+
+bool FileIndexEngine::BuildAllVolumes(IndexData& outData) {
+    DWORD driveMask = GetLogicalDrives();
+    if (driveMask == 0) return false;
+
+    outData.dirs.reserve(16384);
+    outData.entries.reserve(131072);
+    outData.namePool.reserve(2 * 1024 * 1024);
+    outData.nameLowerPool.reserve(2 * 1024 * 1024);
+
+    bool anyMft = false;
+    size_t volCount = 0;
+
+    for (int i = 0; i < 26 && !m_stopFlag.load(); ++i) {
+        if ((driveMask & (1u << i)) == 0) continue;
+        wchar_t letter = static_cast<wchar_t>(L'A' + i);
+        wchar_t root[4] = { letter, L':', L'\\', L'\0' };
+        UINT dtype = GetDriveTypeW(root);
+        if (dtype != DRIVE_FIXED) continue;
+
+        ++volCount;
+        wchar_t fsName[32] = {};
+        bool isNtfs = GetVolumeInformationW(root, nullptr, 0, nullptr, nullptr, nullptr, fsName, _countof(fsName)) &&
+                      _wcsicmp(fsName, L"NTFS") == 0;
+
+        if (isNtfs && TryIndexVolumeMft(letter, outData)) {
+            anyMft = true;
+        } else {
+            IndexVolumeWalk(letter, outData);
+        }
+    }
+
+    outData.usedMft = anyMft;
+    outData.volumeCount = volCount;
+    return !outData.entries.empty();
+}
+
+bool FileIndexEngine::TryIndexVolumeMft(wchar_t driveLetter, IndexData& outData) {
+    wchar_t volPath[16] = {};
+    swprintf_s(volPath, L"\\\\.\\%c:", driveLetter);
+
+    HANDLE hVol = CreateFileW(volPath, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE,
+                              nullptr, OPEN_EXISTING, 0, nullptr);
+    if (hVol == INVALID_HANDLE_VALUE) {
+        return false; // 非管理员权限返回 ERROR_ACCESS_DENIED，外层自动回退目录扫描
+    }
+
+    USN_JOURNAL_DATA_V0 journalData = {};
+    DWORD bytesRet = 0;
+    if (!DeviceIoControl(hVol, FSCTL_QUERY_USN_JOURNAL, nullptr, 0,
+                         &journalData, sizeof(journalData), &bytesRet, nullptr)) {
+        CloseHandle(hVol);
+        return false;
+    }
+
+    struct RawRec {
+        uint64_t parentFrn = 0;
+        std::wstring name;
+        bool isDir = false;
+    };
+
+    std::unordered_map<uint64_t, RawRec> dirMap;
+    dirMap.reserve(32768);
+    std::vector<RawRec> files;
+    files.reserve(131072);
+
+    MFT_ENUM_DATA_V0 med = {};
+    med.StartFileReferenceNumber = 0;
+    med.LowUsn = 0;
+    med.HighUsn = journalData.NextUsn;
+
+    std::vector<BYTE> buf(64 * 1024);
+    while (!m_stopFlag.load()) {
+        DWORD retBytes = 0;
+        if (!DeviceIoControl(hVol, FSCTL_ENUM_USN_DATA, &med, sizeof(med),
+                             buf.data(), static_cast<DWORD>(buf.size()), &retBytes, nullptr)) {
+            break;
+        }
+        if (retBytes <= sizeof(USN)) break;
+
+        med.StartFileReferenceNumber = *reinterpret_cast<DWORDLONG*>(buf.data());
+        DWORD offset = sizeof(USN);
+        while (offset + sizeof(USN_RECORD_V2) <= retBytes) {
+            auto* rec = reinterpret_cast<const USN_RECORD_V2*>(buf.data() + offset);
+            if (rec->RecordLength == 0 || offset + rec->RecordLength > retBytes) break;
+
+            if (rec->FileNameLength > 0 && rec->FileNameLength < 512) {
+                std::wstring name(
+                    reinterpret_cast<const wchar_t*>(reinterpret_cast<const BYTE*>(rec) + rec->FileNameOffset),
+                    rec->FileNameLength / sizeof(wchar_t));
+                if (!name.empty() && name[0] != L'$') {
+                    bool isDir = (rec->FileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0;
+                    uint64_t frn = rec->FileReferenceNumber & 0x0000FFFFFFFFFFFFULL;
+                    uint64_t parent = rec->ParentFileReferenceNumber & 0x0000FFFFFFFFFFFFULL;
+                    if (isDir) {
+                        dirMap[frn] = { parent, std::move(name), true };
+                    } else {
+                        files.push_back({ parent, std::move(name), false });
+                    }
+                }
+            }
+            offset += rec->RecordLength;
+        }
+    }
+    CloseHandle(hVol);
+
+    if (m_stopFlag.load()) return false;
+
+    std::wstring driveRoot;
+    driveRoot.push_back(driveLetter);
+    driveRoot += L":\\";
+
+    // 解析每个目录 FRN 到 outData.dirs 的索引
+    std::unordered_map<uint64_t, uint32_t> frnToDirIdx;
+    frnToDirIdx.reserve(dirMap.size() + 16);
+
+    uint32_t rootDirIdx = static_cast<uint32_t>(outData.dirs.size());
+    outData.dirs.push_back(driveRoot);
+
+    std::function<uint32_t(uint64_t, int)> resolveDir = [&](uint64_t frn, int depth) -> uint32_t {
+        if (depth > 48) return rootDirIdx;
+        auto itIdx = frnToDirIdx.find(frn);
+        if (itIdx != frnToDirIdx.end()) return itIdx->second;
+
+        auto itRaw = dirMap.find(frn);
+        if (itRaw == dirMap.end()) {
+            frnToDirIdx[frn] = rootDirIdx;
+            return rootDirIdx;
+        }
+        uint32_t parentIdx = (itRaw->second.parentFrn == frn)
+            ? rootDirIdx
+            : resolveDir(itRaw->second.parentFrn, depth + 1);
+
+        std::wstring full = outData.dirs[parentIdx];
+        if (!full.empty() && full.back() != L'\\') full.push_back(L'\\');
+        full += itRaw->second.name;
+
+        uint32_t myIdx = static_cast<uint32_t>(outData.dirs.size());
+        outData.dirs.push_back(std::move(full));
+        frnToDirIdx[frn] = myIdx;
+        return myIdx;
+    };
+
+    uint8_t driveIdx = static_cast<uint8_t>(driveLetter - L'A');
+    auto appendEntry = [&](uint32_t dirIdx, const std::wstring& name, bool isDir) {
+        if (name.empty() || name.size() > 65535) return;
+        Entry e;
+        e.dirIdx = dirIdx;
+        e.nameOffset = static_cast<uint32_t>(outData.namePool.size());
+        e.nameLen = static_cast<uint16_t>(name.size());
+        FileCategory cat = isDir ? FileCategory::Other : ClassifyExtension(name.c_str(), name.size());
+        e.flags = static_cast<uint8_t>((isDir ? 1u : 0u) | (static_cast<uint8_t>(cat) << 1));
+        e.driveIdx = driveIdx;
+
+        outData.namePool.insert(outData.namePool.end(), name.begin(), name.end());
+        for (wchar_t c : name) outData.nameLowerPool.push_back(FastLowerW(c));
+        outData.entries.push_back(e);
+    };
+
+    // 加入所有目录自身
+    for (const auto& kv : dirMap) {
+        if (m_stopFlag.load()) return false;
+        uint32_t parentIdx = resolveDir(kv.second.parentFrn, 0);
+        // 过滤 WinSxS 等巨型噪声目录内部文件，但保留常见目录
+        if (outData.dirs[parentIdx].find(L"\\WinSxS") != std::wstring::npos) continue;
+        appendEntry(parentIdx, kv.second.name, true);
+    }
+
+    // 加入所有文件
+    for (const auto& f : files) {
+        if (m_stopFlag.load()) return false;
+        uint32_t parentIdx = resolveDir(f.parentFrn, 0);
+        if (outData.dirs[parentIdx].find(L"\\WinSxS") != std::wstring::npos) continue;
+        appendEntry(parentIdx, f.name, false);
+    }
+    return true;
+}
+
+void FileIndexEngine::IndexVolumeWalk(wchar_t driveLetter, IndexData& outData) {
+    uint8_t driveIdx = static_cast<uint8_t>(driveLetter - L'A');
+    std::wstring root;
+    root.push_back(driveLetter);
+    root += L":\\";
+
+    std::vector<std::wstring> stack;
+    stack.reserve(2048);
+    stack.push_back(root);
+
+    size_t addedForDrive = 0;
+
+    while (!stack.empty() && !m_stopFlag.load() && addedForDrive < kMaxWalkEntriesPerDrive) {
+        std::wstring curDir = std::move(stack.back());
+        stack.pop_back();
+
+        std::wstring pattern = curDir;
+        if (!pattern.empty() && pattern.back() != L'\\') pattern.push_back(L'\\');
+        pattern.push_back(L'*');
+
+        WIN32_FIND_DATAW fd = {};
+        HANDLE hFind = FindFirstFileExW(
+            pattern.c_str(), FindExInfoBasic, &fd,
+            FindExSearchNameMatch, nullptr, FIND_FIRST_EX_LARGE_FETCH);
+        if (hFind == INVALID_HANDLE_VALUE) continue;
+
+        uint32_t dirIdx = static_cast<uint32_t>(outData.dirs.size());
+        outData.dirs.push_back(curDir);
+
+        do {
+            if (m_stopFlag.load()) break;
+            const wchar_t* name = fd.cFileName;
+            if (name[0] == L'.' && (name[1] == L'\0' || (name[1] == L'.' && name[2] == L'\0'))) {
+                continue;
+            }
+            bool isDir = (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0;
+            bool isReparse = (fd.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0;
+
+            if (isDir && ShouldSkipDirName(name)) {
+                continue;
+            }
+
+            size_t len = wcslen(name);
+            if (len > 0 && len <= 65535) {
+                Entry e;
+                e.dirIdx = dirIdx;
+                e.nameOffset = static_cast<uint32_t>(outData.namePool.size());
+                e.nameLen = static_cast<uint16_t>(len);
+                FileCategory cat = isDir ? FileCategory::Other : ClassifyExtension(name, len);
+                e.flags = static_cast<uint8_t>((isDir ? 1u : 0u) | (static_cast<uint8_t>(cat) << 1));
+                e.driveIdx = driveIdx;
+
+                outData.namePool.insert(outData.namePool.end(), name, name + len);
+                for (size_t k = 0; k < len; ++k) outData.nameLowerPool.push_back(FastLowerW(name[k]));
+                outData.entries.push_back(e);
+                ++addedForDrive;
+            }
+
+            if (isDir && !isReparse && stack.size() < 65536) {
+                std::wstring sub = curDir;
+                if (!sub.empty() && sub.back() != L'\\') sub.push_back(L'\\');
+                sub += name;
+                stack.push_back(std::move(sub));
+            }
+        } while (FindNextFileW(hFind, &fd) && addedForDrive < kMaxWalkEntriesPerDrive);
+
+        FindClose(hFind);
+    }
+}
+
+bool FileIndexEngine::SaveSnapshot(const IndexData& data) const {
+    if (m_snapshotPath.empty()) return false;
+    std::wstring tmpPath = m_snapshotPath + L".tmp";
+
+    HANDLE hFile = CreateFileW(tmpPath.c_str(), GENERIC_WRITE, 0, nullptr,
+                               CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (hFile == INVALID_HANDLE_VALUE) return false;
+
+    bool ok = true;
+    auto writeRaw = [&](const void* ptr, DWORD bytes) {
+        if (!ok || bytes == 0) return;
+        DWORD w = 0;
+        if (!WriteFile(hFile, ptr, bytes, &w, nullptr) || w != bytes) ok = false;
+    };
+    auto writeU32 = [&](uint32_t v) { writeRaw(&v, sizeof(v)); };
+
+    writeU32(kSnapshotMagic);
+    writeU32(kSnapshotVersion);
+    writeU32(data.usedMft ? 1u : 0u);
+    writeU32(static_cast<uint32_t>(data.volumeCount));
+    writeU32(static_cast<uint32_t>(data.dirs.size()));
+    writeU32(static_cast<uint32_t>(data.namePool.size()));
+    writeU32(static_cast<uint32_t>(data.entries.size()));
+
+    for (const auto& d : data.dirs) {
+        uint32_t len = static_cast<uint32_t>(d.size());
+        writeU32(len);
+        if (len > 0) writeRaw(d.data(), len * sizeof(wchar_t));
+    }
+    if (!data.namePool.empty()) {
+        // 分块写避免单次 WriteFile 超过 DWORD 限制
+        const BYTE* p = reinterpret_cast<const BYTE*>(data.namePool.data());
+        size_t totalBytes = data.namePool.size() * sizeof(wchar_t);
+        size_t off = 0;
+        while (off < totalBytes && ok) {
+            DWORD chunk = static_cast<DWORD>(std::min<size_t>(4 * 1024 * 1024, totalBytes - off));
+            writeRaw(p + off, chunk);
+            off += chunk;
+        }
+    }
+    if (!data.entries.empty()) {
+        const BYTE* p = reinterpret_cast<const BYTE*>(data.entries.data());
+        size_t totalBytes = data.entries.size() * sizeof(Entry);
+        size_t off = 0;
+        while (off < totalBytes && ok) {
+            DWORD chunk = static_cast<DWORD>(std::min<size_t>(4 * 1024 * 1024, totalBytes - off));
+            writeRaw(p + off, chunk);
+            off += chunk;
+        }
+    }
+
+    BOOL flushed = ok ? FlushFileBuffers(hFile) : FALSE;
+    CloseHandle(hFile);
+    if (!ok || !flushed) {
+        DeleteFileW(tmpPath.c_str());
+        return false;
+    }
+    return MoveFileExW(tmpPath.c_str(), m_snapshotPath.c_str(),
+                       MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH) != FALSE;
+}
+
+bool FileIndexEngine::LoadSnapshot(IndexData& outData) const {
+    if (m_snapshotPath.empty()) return false;
+    HANDLE hFile = CreateFileW(m_snapshotPath.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr,
+                               OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (hFile == INVALID_HANDLE_VALUE) return false;
+
+    auto readRaw = [&](void* ptr, DWORD bytes) -> bool {
+        if (bytes == 0) return true;
+        DWORD r = 0;
+        return ReadFile(hFile, ptr, bytes, &r, nullptr) && r == bytes;
+    };
+    auto readU32 = [&](uint32_t& v) -> bool { return readRaw(&v, sizeof(v)); };
+
+    uint32_t magic = 0, ver = 0, usedMft = 0, volCnt = 0, dirCnt = 0, poolLen = 0, entryCnt = 0;
+    bool ok = readU32(magic) && magic == kSnapshotMagic &&
+              readU32(ver) && ver == kSnapshotVersion &&
+              readU32(usedMft) && readU32(volCnt) &&
+              readU32(dirCnt) && readU32(poolLen) && readU32(entryCnt);
+    if (!ok || dirCnt > 2000000 || poolLen > 64 * 1024 * 1024 || entryCnt > 5000000) {
+        CloseHandle(hFile);
+        return false;
+    }
+
+    outData.usedMft = (usedMft != 0);
+    outData.volumeCount = volCnt;
+    outData.dirs.resize(dirCnt);
+    for (uint32_t i = 0; i < dirCnt; ++i) {
+        uint32_t len = 0;
+        if (!readU32(len) || len > 32768) { CloseHandle(hFile); return false; }
+        outData.dirs[i].resize(len);
+        if (len > 0 && !readRaw(&outData.dirs[i][0], len * sizeof(wchar_t))) {
+            CloseHandle(hFile);
+            return false;
+        }
+    }
+
+    outData.namePool.resize(poolLen);
+    {
+        BYTE* p = reinterpret_cast<BYTE*>(outData.namePool.data());
+        size_t totalBytes = static_cast<size_t>(poolLen) * sizeof(wchar_t);
+        size_t off = 0;
+        while (off < totalBytes) {
+            DWORD chunk = static_cast<DWORD>(std::min<size_t>(4 * 1024 * 1024, totalBytes - off));
+            if (!readRaw(p + off, chunk)) { CloseHandle(hFile); return false; }
+            off += chunk;
+        }
+    }
+    outData.nameLowerPool.resize(poolLen);
+    for (uint32_t i = 0; i < poolLen; ++i) {
+        outData.nameLowerPool[i] = FastLowerW(outData.namePool[i]);
+    }
+
+    outData.entries.resize(entryCnt);
+    {
+        BYTE* p = reinterpret_cast<BYTE*>(outData.entries.data());
+        size_t totalBytes = static_cast<size_t>(entryCnt) * sizeof(Entry);
+        size_t off = 0;
+        while (off < totalBytes) {
+            DWORD chunk = static_cast<DWORD>(std::min<size_t>(4 * 1024 * 1024, totalBytes - off));
+            if (!readRaw(p + off, chunk)) { CloseHandle(hFile); return false; }
+            off += chunk;
+        }
+    }
+
+    CloseHandle(hFile);
+    return true;
+}
+
+void FileIndexEngine::Search(const std::wstring& rawQuery,
+                             FilterMode filter,
+                             bool useRegex,
+                             uint64_t generation,
+                             const std::atomic<uint64_t>& latestGen,
+                             std::vector<SearchHit>& outHits,
+                             double& outElapsedMs,
+                             size_t maxResults) const {
+    auto t0 = std::chrono::steady_clock::now();
+    outHits.clear();
+    outElapsedMs = 0.0;
+
+    // 去除首尾空白
+    std::wstring q = rawQuery;
+    while (!q.empty() && iswspace(q.front())) q.erase(q.begin());
+    while (!q.empty() && iswspace(q.back())) q.pop_back();
+
+    // 解析 "目录 # 文件名" 路径过滤语法
+    std::wstring dirPart;
+    std::wstring namePart = q;
+    if (!useRegex) {
+        size_t hashPos = q.find(L'#');
+        if (hashPos != std::wstring::npos) {
+            dirPart = q.substr(0, hashPos);
+            namePart = q.substr(hashPos + 1);
+        }
+    }
+
+    auto splitTokens = [](const std::wstring& s) {
+        std::vector<std::wstring> toks;
+        std::wistringstream iss(s);
+        std::wstring tok;
+        while (iss >> tok) {
+            toks.push_back(ToLowerFast(tok));
+        }
+        return toks;
+    };
+
+    std::vector<std::wstring> dirTokens = splitTokens(dirPart);
+    std::vector<std::wstring> nameTokens = useRegex ? std::vector<std::wstring>{} : splitTokens(namePart);
+
+    std::wregex regexObj;
+    bool regexValid = false;
+    if (useRegex && !q.empty()) {
+        try {
+            regexObj = std::wregex(q, std::regex_constants::icase | std::regex_constants::optimize);
+            regexValid = true;
+        } catch (const std::regex_error&) {
+            return;
+        }
+    }
+
+    std::lock_guard<std::mutex> lk(m_dataMutex);
+    const size_t total = m_data.entries.size();
+    if (total == 0) return;
+
+    // 预计算每个目录是否匹配 dirTokens（只需 O(dirs) 一次，大幅加速）
+    std::vector<uint8_t> dirMatchMask;
+    if (!dirTokens.empty()) {
+        dirMatchMask.resize(m_data.dirs.size(), 0);
+        for (size_t di = 0; di < m_data.dirs.size(); ++di) {
+            std::wstring dLow = ToLowerFast(m_data.dirs[di]);
+            bool allOk = true;
+            for (const auto& dt : dirTokens) {
+                bool hasWild = (dt.find(L'*') != std::wstring::npos || dt.find(L'?') != std::wstring::npos);
+                bool m = hasWild ? WildcardMatch(dt.c_str(), dt.size(), dLow.c_str(), dLow.size())
+                                 : ContainsLower(dLow.c_str(), dLow.size(), dt.c_str(), dt.size());
+                if (!m) { allOk = false; break; }
+            }
+            dirMatchMask[di] = allOk ? 1 : 0;
+        }
+    }
+
+    outHits.reserve(std::min<size_t>(maxResults, 512));
+
+    for (size_t i = 0; i < total; ++i) {
+        if ((i & 4095u) == 0 && latestGen.load(std::memory_order_relaxed) != generation) {
+            return; // 已被更新的按键输入取消
+        }
+
+        const Entry& e = m_data.entries[i];
+        bool isDir = e.IsDir();
+        FileCategory cat = e.Category();
+
+        // 分类筛选
+        if (filter == FilterMode::FileOnly && isDir) continue;
+        if (filter == FilterMode::FolderOnly && !isDir) continue;
+        if (filter == FilterMode::Document && (isDir || cat != FileCategory::Document)) continue;
+        if (filter == FilterMode::Image && (isDir || cat != FileCategory::Image)) continue;
+        if (filter == FilterMode::Video && (isDir || cat != FileCategory::Video)) continue;
+        if (filter == FilterMode::Archive && (isDir || cat != FileCategory::Archive)) continue;
+        if (filter == FilterMode::Program && (isDir || cat != FileCategory::Program)) continue;
+
+        if (!dirMatchMask.empty() && (e.dirIdx >= dirMatchMask.size() || !dirMatchMask[e.dirIdx])) {
+            continue;
+        }
+
+        const wchar_t* nameLow = m_data.nameLowerPool.data() + e.nameOffset;
+        size_t nameLen = e.nameLen;
+        int score = 0;
+
+        if (useRegex) {
+            if (regexValid) {
+                if (!std::regex_search(nameLow, nameLow + nameLen, regexObj)) continue;
+                score = 50;
+            }
+        } else if (!nameTokens.empty()) {
+            bool matchedAll = true;
+            for (const auto& tk : nameTokens) {
+                bool hasWild = (tk.find(L'*') != std::wstring::npos || tk.find(L'?') != std::wstring::npos);
+                if (hasWild) {
+                    if (!WildcardMatch(tk.c_str(), tk.size(), nameLow, nameLen)) {
+                        matchedAll = false;
+                        break;
+                    }
+                    score += 40;
+                } else {
+                    if (!ContainsLower(nameLow, nameLen, tk.c_str(), tk.size())) {
+                        matchedAll = false;
+                        break;
+                    }
+                    if (nameLen == tk.size()) score += 120;
+                    else if (wmemcmp(nameLow, tk.c_str(), tk.size()) == 0) score += 80;
+                    else score += 30;
+                }
+            }
+            if (!matchedAll) continue;
+        }
+
+        SearchHit hit;
+        hit.entryIdx = static_cast<uint32_t>(i);
+        hit.name.assign(m_data.namePool.data() + e.nameOffset, nameLen);
+        hit.dirPath = (e.dirIdx < m_data.dirs.size()) ? m_data.dirs[e.dirIdx] : L"";
+        hit.fullPath = hit.dirPath;
+        if (!hit.fullPath.empty() && hit.fullPath.back() != L'\\') hit.fullPath.push_back(L'\\');
+        hit.fullPath += hit.name;
+        hit.isDir = isDir;
+        hit.category = cat;
+        hit.score = score + (isDir ? 5 : 0);
+        outHits.push_back(std::move(hit));
+
+        if (outHits.size() >= maxResults) break;
+    }
+
+    if (!q.empty() && outHits.size() > 1) {
+        std::stable_sort(outHits.begin(), outHits.end(), [](const SearchHit& a, const SearchHit& b) {
+            if (a.score != b.score) return a.score > b.score;
+            return a.name.size() < b.name.size();
+        });
+    }
+
+    auto t1 = std::chrono::steady_clock::now();
+    outElapsedMs = std::chrono::duration<double, std::milli>(t1 - t0).count();
+}
+
+void FileIndexEngine::EnsureHitMetadata(SearchHit& hit) {
+    if (hit.metaLoaded) return;
+    hit.metaLoaded = true;
+    WIN32_FILE_ATTRIBUTE_DATA fad = {};
+    if (GetFileAttributesExW(hit.fullPath.c_str(), GetFileExInfoStandard, &fad)) {
+        hit.lastWriteTime = fad.ftLastWriteTime;
+        hit.timeText = FormatFileTime(fad.ftLastWriteTime);
+        if (hit.isDir) {
+            hit.fileSize = 0;
+            hit.sizeText = L"文件夹";
+        } else {
+            ULARGE_INTEGER li = {};
+            li.LowPart = fad.nFileSizeLow;
+            li.HighPart = fad.nFileSizeHigh;
+            hit.fileSize = li.QuadPart;
+            hit.sizeText = FormatFileSize(hit.fileSize);
+        }
+    } else {
+        hit.sizeText = hit.isDir ? L"文件夹" : L"--";
+        hit.timeText = L"--";
+    }
+}
+
+std::wstring FileIndexEngine::FormatFileSize(uint64_t bytes) {
+    wchar_t buf[32] = {};
+    if (bytes < 1024ULL) {
+        swprintf_s(buf, L"%llu B", static_cast<unsigned long long>(bytes));
+    } else if (bytes < 1024ULL * 1024ULL) {
+        swprintf_s(buf, L"%.1f KB", static_cast<double>(bytes) / 1024.0);
+    } else if (bytes < 1024ULL * 1024ULL * 1024ULL) {
+        swprintf_s(buf, L"%.1f MB", static_cast<double>(bytes) / (1024.0 * 1024.0));
+    } else {
+        swprintf_s(buf, L"%.2f GB", static_cast<double>(bytes) / (1024.0 * 1024.0 * 1024.0));
+    }
+    return buf;
+}
+
+std::wstring FileIndexEngine::FormatFileTime(const FILETIME& ft) {
+    FILETIME localFt = {};
+    SYSTEMTIME st = {};
+    if (!FileTimeToLocalFileTime(&ft, &localFt) || !FileTimeToSystemTime(&localFt, &st)) {
+        return L"--";
+    }
+    wchar_t buf[32] = {};
+    swprintf_s(buf, L"%04u-%02u-%02u %02u:%02u", st.wYear, st.wMonth, st.wDay, st.wHour, st.wMinute);
+    return buf;
+}
+
+} // namespace fqs
