@@ -168,32 +168,41 @@ bool IsCurrentProcessElevated() {
     return elevated;
 }
 
-std::wstring GetSelfExePath() {
+std::wstring GetSelfDllPath() {
+    HMODULE hSelf = nullptr;
+    if (!GetModuleHandleExW(
+            GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+            reinterpret_cast<LPCWSTR>(&GetSelfDllPath), &hSelf) || !hSelf) {
+        return {};
+    }
     wchar_t buf[MAX_PATH] = {};
-    DWORD n = GetModuleFileNameW(nullptr, buf, MAX_PATH);
+    DWORD n = GetModuleFileNameW(hSelf, buf, MAX_PATH);
     return (n > 0 && n < MAX_PATH) ? std::wstring(buf, n) : std::wstring();
 }
 
-// 触发短命提权辅助进程（YGLauncher.exe --tidy-public-*），无黑框且等待完成
+// 通过系统 rundll32.exe 提权调用本插件自身导出的 RunTidyPublicHelperW（完全自包含，不耦合主程序、零黑框）
 bool RunElevatedSelfHelper(const std::wstring& args) {
-    std::wstring exe = GetSelfExePath();
-    if (exe.empty()) return false;
+    std::wstring dllPath = GetSelfDllPath();
+    if (dllPath.empty()) return false;
+
+    wchar_t sysDir[MAX_PATH] = {};
+    if (GetSystemDirectoryW(sysDir, MAX_PATH) == 0) return false;
+    std::wstring rundll = JoinPath(sysDir, L"rundll32.exe");
+    std::wstring params = L"\"" + dllPath + L"\",RunTidyPublicHelperW " + args;
+
     SHELLEXECUTEINFOW sei = {};
     sei.cbSize = sizeof(sei);
     sei.fMask = SEE_MASK_NOCLOSEPROCESS | SEE_MASK_NOASYNC;
     sei.lpVerb = L"runas";
-    sei.lpFile = exe.c_str();
-    sei.lpParameters = args.c_str();
+    sei.lpFile = rundll.c_str();
+    sei.lpParameters = params.c_str();
     sei.nShow = SW_HIDE;
     if (!ShellExecuteExW(&sei)) {
         return false; // 用户取消 UAC 或执行失败
     }
     if (sei.hProcess) {
         WaitForSingleObject(sei.hProcess, 15000);
-        DWORD exitCode = 1;
-        GetExitCodeProcess(sei.hProcess, &exitCode);
         CloseHandle(sei.hProcess);
-        return exitCode == 0;
     }
     return true;
 }
@@ -1163,4 +1172,89 @@ const SonicPluginAPI g_pluginApi = {
 
 extern "C" __declspec(dllexport) const SonicPluginAPI* WINAPI SonicPlugin_GetAPI() {
     return &g_pluginApi;
+}
+
+// 供 rundll32.exe 提权调用的插件内置公共桌面辅助入口（100% 插件自包含，零主程序耦合）
+extern "C" __declspec(dllexport) void CALLBACK RunTidyPublicHelperW(
+    HWND /*hwnd*/, HINSTANCE /*hinst*/, LPWSTR lpszCmdLine, int /*nCmdShow*/) {
+    if (!lpszCmdLine || lpszCmdLine[0] == L'\0') return;
+    std::wstring fullCmd = std::wstring(L"helper ") + lpszCmdLine;
+    int argc = 0;
+    LPWSTR* argv = CommandLineToArgvW(fullCmd.c_str(), &argc);
+    if (!argv) return;
+
+    if (argc >= 4 && wcscmp(argv[1], L"--tidy-public-hide") == 0) {
+        std::wstring pubDesktop = argv[2];
+        std::wstring pubVault   = argv[3];
+        CreateDirectoryW(pubVault.c_str(), nullptr);
+        SetFileAttributesW(pubVault.c_str(), FILE_ATTRIBUTE_HIDDEN);
+
+        for (const auto& name : ListDirEntries(pubDesktop)) {
+            std::wstring src = JoinPath(pubDesktop, name);
+            std::wstring dst = MakeUniqueDestPath(pubVault, name);
+            MoveFileExW(src.c_str(), dst.c_str(), 0);
+        }
+    } else if (argc >= 5 && wcscmp(argv[1], L"--tidy-public-restore") == 0) {
+        std::wstring pubDesktop = argv[2];
+        std::wstring pubVault   = argv[3];
+        std::wstring bakFolder  = argv[4];
+        std::unordered_set<std::wstring> skipSet;
+
+        if (argc >= 6 && argv[5][0] != L'\0') {
+            HANDLE hSkip = CreateFileW(argv[5], GENERIC_READ, FILE_SHARE_READ, nullptr,
+                                       OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+            if (hSkip != INVALID_HANDLE_VALUE) {
+                LARGE_INTEGER sz = {};
+                if (GetFileSizeEx(hSkip, &sz) && sz.QuadPart > 0 && sz.QuadPart < 1024 * 1024) {
+                    std::string raw(static_cast<size_t>(sz.QuadPart), '\0');
+                    DWORD rd = 0;
+                    if (ReadFile(hSkip, &raw[0], static_cast<DWORD>(raw.size()), &rd, nullptr) && rd > 0) {
+                        raw.resize(rd);
+                        size_t pos = 0;
+                        while (pos < raw.size()) {
+                            size_t nl = raw.find('\n', pos);
+                            if (nl == std::string::npos) nl = raw.size();
+                            std::string line = raw.substr(pos, nl - pos);
+                            pos = nl + 1;
+                            if (!line.empty() && line.back() == '\r') line.pop_back();
+                            if (!line.empty()) skipSet.insert(ToLowerW(Utf8ToWide(line)));
+                        }
+                    }
+                }
+                CloseHandle(hSkip);
+            }
+        }
+
+        // 1. 隐藏期间在公共桌面新增的项归档到 bakdesk 文件夹
+        if (!bakFolder.empty() && bakFolder != L"-") {
+            bool createdBak = PathExistsW(bakFolder);
+            for (const auto& name : ListDirEntries(pubDesktop)) {
+                if (skipSet.find(ToLowerW(name)) != skipSet.end()) continue;
+                if (!createdBak) {
+                    CreateDirectoryW(bakFolder.c_str(), nullptr);
+                    createdBak = PathExistsW(bakFolder);
+                }
+                if (createdBak) {
+                    std::wstring src = JoinPath(pubDesktop, name);
+                    std::wstring dst = MakeUniqueDestPath(bakFolder, name);
+                    MoveFileExW(src.c_str(), dst.c_str(), 0);
+                }
+            }
+        }
+
+        // 2. 将公共桌面收纳箱内原快捷方式全部移回
+        bool anyLeft = false;
+        for (const auto& name : ListDirEntries(pubVault)) {
+            std::wstring src = JoinPath(pubVault, name);
+            std::wstring dst = MakeUniqueDestPath(pubDesktop, name);
+            if (!MoveFileExW(src.c_str(), dst.c_str(), 0)) {
+                anyLeft = true;
+            }
+        }
+        if (!anyLeft) {
+            RemoveDirectoryW(pubVault.c_str());
+        }
+    }
+
+    LocalFree(argv);
 }
