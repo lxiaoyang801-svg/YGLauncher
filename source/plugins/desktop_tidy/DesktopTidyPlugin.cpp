@@ -1210,7 +1210,42 @@ void DoRestoreDesktop(TidyState& st) {
     if (IsDesktopAutoArrangeEnabled()) {
         detail += L"（系统已开自动排列）";
     }
-    PostTidyResultToUi(L"桌面已恢复原状", detail, false, !restorePositions.empty(), std::move(restorePositions));
+    PostTidyResultToUi(L"桌面已恢复原状", detail, false);
+
+    // 直接在当前 STA 工作线程轮询 Explorer 刷新就绪并精准还原坐标（与实测 0 错位路径 100% 一致，
+    // 避免绕道 HWND_MESSAGE 定时器丢失或被中断）
+    if (!restorePositions.empty() && !IsDesktopAutoArrangeEnabled()) {
+        const size_t totalSaved = restorePositions.size();
+        const size_t expectedReady = std::max<size_t>(1, (totalSaved * 90) / 100);
+        size_t lastMatched = 0;
+        int stableTicks = 0;
+        size_t finalMatched = 0;
+        int tries = 0;
+        bool cancelled = false;
+        for (tries = 1; tries <= 40; ++tries) {
+            if (g_cancelEvent && WaitForSingleObject(g_cancelEvent, 150) == WAIT_OBJECT_0) {
+                cancelled = true;
+                break;
+            }
+            if (!g_cancelEvent) Sleep(150);
+            finalMatched = CountMatchedDesktopIcons(restorePositions);
+            if (finalMatched >= expectedReady && finalMatched == lastMatched) {
+                ++stableTicks;
+            } else {
+                lastMatched = finalMatched;
+                stableTicks = 0;
+            }
+            if (finalMatched >= totalSaved || (finalMatched >= expectedReady && stableTicks >= 3)) {
+                break;
+            }
+        }
+        if (!cancelled) {
+            RestoreDesktopIconPositions(restorePositions, false);
+            if (!g_cancelEvent || WaitForSingleObject(g_cancelEvent, 600) != WAIT_OBJECT_0) {
+                RestoreDesktopIconPositions(restorePositions, true);
+            }
+        }
+    }
 }
 
 void ToggleDesktopTidy() {

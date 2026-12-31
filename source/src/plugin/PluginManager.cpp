@@ -29,7 +29,7 @@ PluginManager::PluginManager() = default;
 PluginManager::~PluginManager() { Shutdown(); }
 
 std::wstring PluginManager::NormalizePathKey(const std::wstring& path) {
-    std::wstring key = path;
+    std::wstring key = ShellHelper::ExpandAppRelativePath(path);
     std::transform(key.begin(), key.end(), key.begin(), [](wchar_t c) {
         return static_cast<wchar_t>(std::towlower(c));
     });
@@ -568,8 +568,9 @@ void PluginManager::ScanAndLoadAll(const std::vector<std::wstring>& customPaths,
         pausedSet.insert(NormalizePathKey(pp));
     }
 
-    auto tryAdd = [&](const std::wstring& path, bool custom) {
-        if (path.empty()) return;
+    auto tryAdd = [&](const std::wstring& rawPath, bool custom) {
+        if (rawPath.empty()) return;
+        std::wstring path = ShellHelper::ExpandAppRelativePath(rawPath);
         bool diskExists = ShellHelper::PathExists(path);
         bool isVirtualOrCmd = custom && (ShellHelper::IsSystemActionPath(path) ||
                                          ShellHelper::IsUrlPath(path) ||
@@ -752,12 +753,16 @@ bool PluginManager::ImportPluginFile(const std::wstring& srcPath,
         }
     }
     // 如果该插件之前被卸载或禁用过，重新导入时自动移出名单恢复加载
+    std::wstring dstKey = NormalizePathKey(dstPath);
+    std::wstring srcKey = NormalizePathKey(srcPath);
     disabledPaths.erase(std::remove_if(disabledPaths.begin(), disabledPaths.end(), [&](const std::wstring& p) {
-        return _wcsicmp(p.c_str(), dstPath.c_str()) == 0 || _wcsicmp(p.c_str(), srcPath.c_str()) == 0;
+        std::wstring k = NormalizePathKey(p);
+        return k == dstKey || k == srcKey;
     }), disabledPaths.end());
     if (pausedPaths) {
         pausedPaths->erase(std::remove_if(pausedPaths->begin(), pausedPaths->end(), [&](const std::wstring& p) {
-            return _wcsicmp(p.c_str(), dstPath.c_str()) == 0 || _wcsicmp(p.c_str(), srcPath.c_str()) == 0;
+            std::wstring k = NormalizePathKey(p);
+            return k == dstKey || k == srcKey;
         }), pausedPaths->end());
     }
     return true;
@@ -786,18 +791,18 @@ bool PluginManager::UninstallPlugin(size_t index,
     // 2. 不删除 plugins/ 目录里的原文件：外部插件移出 customPaths，内置目录插件加入不加载名单
     if (isCustom) {
         customPaths.erase(std::remove_if(customPaths.begin(), customPaths.end(), [&](const std::wstring& p) {
-            return _wcsicmp(p.c_str(), filePath.c_str()) == 0;
+            return NormalizePathKey(p) == normKey;
         }), customPaths.end());
     } else {
         bool alreadyDisabled = false;
         for (const auto& dp : disabledPaths) {
-            if (_wcsicmp(dp.c_str(), filePath.c_str()) == 0) {
+            if (NormalizePathKey(dp) == normKey) {
                 alreadyDisabled = true;
                 break;
             }
         }
         if (!alreadyDisabled) {
-            disabledPaths.push_back(filePath);
+            disabledPaths.push_back(ShellHelper::TryConvertToAppRelativePath(filePath, false));
         }
     }
 

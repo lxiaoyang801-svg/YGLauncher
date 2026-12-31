@@ -2743,7 +2743,14 @@ void MainWindow::ShowGroupContextMenu(int groupIndex, POINT screenPt) {
 void MainWindow::ShowItemContextMenu(VisibleItemRef ref, POINT screenPt) {
     if (ref.groupIndex < 0 || ref.groupIndex >= static_cast<int>(m_config.groups.size())) return;
     if (ref.itemIndex < 0 || ref.itemIndex >= static_cast<int>(m_config.groups[ref.groupIndex].items.size())) return;
-    uint64_t targetItemId = m_config.groups[ref.groupIndex].items[ref.itemIndex].id;
+    const auto& curItem = m_config.groups[ref.groupIndex].items[ref.itemIndex];
+    uint64_t targetItemId = curItem.id;
+    bool hasRelPath = ShellHelper::IsAppRelativePath(curItem.rawPath) ||
+                      ShellHelper::IsAppRelativePath(curItem.targetPath) ||
+                      ShellHelper::IsAppRelativePath(curItem.workingDir);
+    bool canToRel = ShellHelper::CanConvertToAppRelativePath(curItem.rawPath, true) ||
+                    ShellHelper::CanConvertToAppRelativePath(curItem.targetPath, true) ||
+                    ShellHelper::CanConvertToAppRelativePath(curItem.workingDir, true);
 
     m_menuActive = true;
     HMENU hMenu = CreatePopupMenu();
@@ -2753,8 +2760,11 @@ void MainWindow::ShowItemContextMenu(VisibleItemRef ref, POINT screenPt) {
     AppendMenuW(hMenu, MF_STRING, 409, L"资源管理器菜单...");
     AppendMenuW(hMenu, MF_SEPARATOR, 0, nullptr);
     AppendMenuW(hMenu, MF_STRING, 408, L"编辑...");
+    AppendMenuW(hMenu, MF_STRING, 407, L"删除此项");
+    AppendMenuW(hMenu, MF_STRING, 406, L"刷新图标缓存");
 
-    // 移动到（其他分组）
+    // 更多子菜单：移动到/复制到（仅在存在其他分组时显示）+ 转为相对路径/转为绝对路径
+    HMENU hMore = CreatePopupMenu();
     if (m_config.groups.size() > 1) {
         HMENU hMove = CreatePopupMenu();
         HMENU hCopy = CreatePopupMenu();
@@ -2763,16 +2773,13 @@ void MainWindow::ShowItemContextMenu(VisibleItemRef ref, POINT screenPt) {
             AppendMenuW(hMove, MF_STRING, 500 + static_cast<UINT>(gi), m_config.groups[gi].name.c_str());
             AppendMenuW(hCopy, MF_STRING, 800 + static_cast<UINT>(gi), m_config.groups[gi].name.c_str());
         }
-        AppendMenuW(hMenu, MF_POPUP, reinterpret_cast<UINT_PTR>(hMove), L"移动到");
-        AppendMenuW(hMenu, MF_POPUP, reinterpret_cast<UINT_PTR>(hCopy), L"复制到");
-    } else {
-        AppendMenuW(hMenu, MF_STRING | MF_GRAYED, 0, L"移动到（无其他分组）");
-        AppendMenuW(hMenu, MF_STRING | MF_GRAYED, 0, L"复制到（无其他分组）");
+        AppendMenuW(hMore, MF_POPUP, reinterpret_cast<UINT_PTR>(hMove), L"移动到");
+        AppendMenuW(hMore, MF_POPUP, reinterpret_cast<UINT_PTR>(hCopy), L"复制到");
+        AppendMenuW(hMore, MF_SEPARATOR, 0, nullptr);
     }
-
-    AppendMenuW(hMenu, MF_STRING, 406, L"刷新图标缓存");
-    AppendMenuW(hMenu, MF_SEPARATOR, 0, nullptr);
-    AppendMenuW(hMenu, MF_STRING, 407, L"删除此项");
+    AppendMenuW(hMore, MF_STRING | (canToRel ? 0 : MF_GRAYED), 410, L"转为相对路径");
+    AppendMenuW(hMore, MF_STRING | (hasRelPath ? 0 : MF_GRAYED), 411, L"转为绝对路径");
+    AppendMenuW(hMenu, MF_POPUP, reinterpret_cast<UINT_PTR>(hMore), L"更多");
 
     SetForegroundWindow(m_hwnd);
     UINT cmd = TrackPopupMenu(hMenu, TPM_RETURNCMD, screenPt.x, screenPt.y, 0, m_hwnd, nullptr);
@@ -2856,6 +2863,20 @@ void MainWindow::ShowItemContextMenu(VisibleItemRef ref, POINT screenPt) {
             }
         }
         InvalidateRect(m_hwnd, nullptr, FALSE);
+    } else if (cmd == 410) {
+        item.rawPath = ShellHelper::TryConvertToAppRelativePath(item.rawPath, true);
+        item.targetPath = ShellHelper::TryConvertToAppRelativePath(item.targetPath, true);
+        item.workingDir = ShellHelper::TryConvertToAppRelativePath(item.workingDir, true);
+        ShellHelper::CheckItemExists(item);
+        ScheduleSaveConfig();
+        InvalidateRect(m_hwnd, nullptr, FALSE);
+    } else if (cmd == 411) {
+        item.rawPath = ShellHelper::ExpandAppRelativePath(item.rawPath);
+        item.targetPath = ShellHelper::ExpandAppRelativePath(item.targetPath);
+        item.workingDir = ShellHelper::ExpandAppRelativePath(item.workingDir);
+        ShellHelper::CheckItemExists(item);
+        ScheduleSaveConfig();
+        InvalidateRect(m_hwnd, nullptr, FALSE);
     } else if (cmd == 407) {
         uint64_t id = item.id;
         m_config.groups[ref.groupIndex].items.erase(m_config.groups[ref.groupIndex].items.begin() + ref.itemIndex);
@@ -2932,6 +2953,8 @@ void MainWindow::ShowGridEmptyContextMenu(POINT screenPt) {
     AppendMenuW(hMenu, MF_STRING, 606, L"从开始菜单添加");
     AppendMenuW(hMenu, MF_SEPARATOR, 0, nullptr);
     AppendMenuW(hMenu, MF_STRING, 605, L"刷新失效状态");
+    AppendMenuW(hMenu, MF_STRING, 608, L"全部转为相对路径");
+    AppendMenuW(hMenu, MF_STRING, 609, L"全部转为绝对路径");
 
     SetForegroundWindow(m_hwnd);
     UINT cmd = TrackPopupMenu(hMenu, TPM_RETURNCMD, screenPt.x, screenPt.y, 0, m_hwnd, nullptr);
@@ -3105,6 +3128,30 @@ void MainWindow::ShowGridEmptyContextMenu(POINT screenPt) {
     } else if (cmd == 605) {
         CheckCurrentGroupMissingStatus();
         InvalidateRect(m_hwnd, nullptr, FALSE);
+    } else if (cmd == 608 || cmd == 609) {
+        if (m_config.activeGroupIndex >= 0 && m_config.activeGroupIndex < static_cast<int>(m_config.groups.size())) {
+            bool toRel = (cmd == 608);
+            bool anyChanged = false;
+            for (auto& item : m_config.groups[m_config.activeGroupIndex].items) {
+                std::wstring newRaw = toRel ? ShellHelper::TryConvertToAppRelativePath(item.rawPath, true)
+                                            : ShellHelper::ExpandAppRelativePath(item.rawPath);
+                std::wstring newTgt = toRel ? ShellHelper::TryConvertToAppRelativePath(item.targetPath, true)
+                                            : ShellHelper::ExpandAppRelativePath(item.targetPath);
+                std::wstring newDir = toRel ? ShellHelper::TryConvertToAppRelativePath(item.workingDir, true)
+                                            : ShellHelper::ExpandAppRelativePath(item.workingDir);
+                if (newRaw != item.rawPath || newTgt != item.targetPath || newDir != item.workingDir) {
+                    item.rawPath = std::move(newRaw);
+                    item.targetPath = std::move(newTgt);
+                    item.workingDir = std::move(newDir);
+                    ShellHelper::CheckItemExists(item);
+                    anyChanged = true;
+                }
+            }
+            if (anyChanged) {
+                ScheduleSaveConfig();
+                InvalidateRect(m_hwnd, nullptr, FALSE);
+            }
+        }
     }
 }
 
@@ -3550,22 +3597,25 @@ void MainWindow::PinLaunchItemToPluginBar(const VisibleItemRef& ref) {
         }
     }
     if (plugTarget.empty()) return;
+    // 若位于软件当前目录及子目录内，自动采用 %FR%\ 相对路径存储
+    plugTarget = ShellHelper::TryConvertToAppRelativePath(plugTarget, false);
+    std::wstring plugExpanded = ShellHelper::ExpandAppRelativePath(plugTarget);
 
     // 自动移出禁用/暂停名单并去重加入 customPluginPaths
     m_config.disabledPluginPaths.erase(
         std::remove_if(m_config.disabledPluginPaths.begin(), m_config.disabledPluginPaths.end(), [&](const std::wstring& dp) {
-            return _wcsicmp(dp.c_str(), plugTarget.c_str()) == 0;
+            return _wcsicmp(ShellHelper::ExpandAppRelativePath(dp).c_str(), plugExpanded.c_str()) == 0;
         }),
         m_config.disabledPluginPaths.end());
     m_config.pausedPluginPaths.erase(
         std::remove_if(m_config.pausedPluginPaths.begin(), m_config.pausedPluginPaths.end(), [&](const std::wstring& pp) {
-            return _wcsicmp(pp.c_str(), plugTarget.c_str()) == 0;
+            return _wcsicmp(ShellHelper::ExpandAppRelativePath(pp).c_str(), plugExpanded.c_str()) == 0;
         }),
         m_config.pausedPluginPaths.end());
 
     bool exists = false;
     for (const auto& old : m_config.customPluginPaths) {
-        if (_wcsicmp(old.c_str(), plugTarget.c_str()) == 0) { exists = true; break; }
+        if (_wcsicmp(ShellHelper::ExpandAppRelativePath(old).c_str(), plugExpanded.c_str()) == 0) { exists = true; break; }
     }
     if (!exists) {
         m_config.customPluginPaths.push_back(plugTarget);
@@ -3596,13 +3646,16 @@ void MainWindow::PinLaunchItemToPluginBar(const VisibleItemRef& ref) {
 
 void MainWindow::AddCustomPlugins(const std::vector<std::wstring>& paths) {
     bool changed = false;
-    for (const auto& p : paths) {
-        if (p.empty() || !ShellHelper::PathExists(p)) continue;
+    for (const auto& rawP : paths) {
+        if (rawP.empty()) continue;
+        if (!ShellHelper::PathExists(rawP) && !ShellHelper::IsUrlPath(rawP) && !ShellHelper::IsSystemActionPath(rawP)) continue;
+        std::wstring p = ShellHelper::TryConvertToAppRelativePath(rawP, false);
+        std::wstring pExpanded = ShellHelper::ExpandAppRelativePath(p);
         // 如果拖入的是之前卸载或禁用过的插件，自动移出名单恢复加载
         size_t before = m_config.disabledPluginPaths.size();
         m_config.disabledPluginPaths.erase(
             std::remove_if(m_config.disabledPluginPaths.begin(), m_config.disabledPluginPaths.end(), [&](const std::wstring& dp) {
-                return _wcsicmp(dp.c_str(), p.c_str()) == 0;
+                return _wcsicmp(ShellHelper::ExpandAppRelativePath(dp).c_str(), pExpanded.c_str()) == 0;
             }),
             m_config.disabledPluginPaths.end());
         if (m_config.disabledPluginPaths.size() != before) changed = true;
@@ -3610,14 +3663,14 @@ void MainWindow::AddCustomPlugins(const std::vector<std::wstring>& paths) {
         size_t beforePaused = m_config.pausedPluginPaths.size();
         m_config.pausedPluginPaths.erase(
             std::remove_if(m_config.pausedPluginPaths.begin(), m_config.pausedPluginPaths.end(), [&](const std::wstring& pp) {
-                return _wcsicmp(pp.c_str(), p.c_str()) == 0;
+                return _wcsicmp(ShellHelper::ExpandAppRelativePath(pp).c_str(), pExpanded.c_str()) == 0;
             }),
             m_config.pausedPluginPaths.end());
         if (m_config.pausedPluginPaths.size() != beforePaused) changed = true;
 
         bool exists = false;
         for (const auto& old : m_config.customPluginPaths) {
-            if (_wcsicmp(old.c_str(), p.c_str()) == 0) { exists = true; break; }
+            if (_wcsicmp(ShellHelper::ExpandAppRelativePath(old).c_str(), pExpanded.c_str()) == 0) { exists = true; break; }
         }
         if (!exists) {
             m_config.customPluginPaths.push_back(p);

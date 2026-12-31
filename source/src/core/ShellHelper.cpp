@@ -45,8 +45,130 @@ void ShellHelper::EnsureDirExists(const std::wstring& dir) {
 
 bool ShellHelper::PathExists(const std::wstring& path) {
     if (path.empty()) return false;
-    DWORD attr = GetFileAttributesW(path.c_str());
+    std::wstring realPath = ExpandAppRelativePath(path);
+    DWORD attr = GetFileAttributesW(realPath.c_str());
     return attr != INVALID_FILE_ATTRIBUTES;
+}
+
+bool ShellHelper::IsAppRelativePath(const std::wstring& path) {
+    size_t i = 0;
+    while (i < path.size() && (path[i] == L' ' || path[i] == L'\t' || path[i] == L'"')) ++i;
+    if (i + 4 > path.size()) return false;
+    if (_wcsnicmp(path.c_str() + i, L"%FR%", 4) != 0) return false;
+    if (i + 4 == path.size()) return true;
+    wchar_t next = path[i + 4];
+    return next == L'\\' || next == L'/' || next == L'"' || next == L' ' || next == L'\t';
+}
+
+std::wstring ShellHelper::ExpandAppRelativePath(const std::wstring& path) {
+    if (path.empty() || path.size() < 4) return path;
+    std::wstring exeDir = GetExeDir();
+    while (exeDir.size() > 3 && (exeDir.back() == L'\\' || exeDir.back() == L'/')) {
+        exeDir.pop_back();
+    }
+
+    std::wstring out;
+    out.reserve(path.size() + exeDir.size());
+    bool replaced = false;
+    for (size_t i = 0; i < path.size(); ) {
+        if (i + 4 <= path.size() && _wcsnicmp(path.c_str() + i, L"%FR%", 4) == 0) {
+            out += exeDir;
+            // 若 exeDir 已以斜杠结尾（如 C:\）且后面紧跟 \，避免出现 C:\\xxx
+            if (!exeDir.empty() && exeDir.back() == L'\\' &&
+                i + 4 < path.size() && (path[i + 4] == L'\\' || path[i + 4] == L'/')) {
+                i += 5;
+            } else {
+                i += 4;
+            }
+            replaced = true;
+        } else {
+            out.push_back(path[i++]);
+        }
+    }
+    if (!replaced) return path;
+
+    // 若是包含 ".." 的纯本地路径（无引号且非 URL），用 GetFullPathNameW 规范化
+    if (out.find(L'"') == std::wstring::npos && out.find(L"..") != std::wstring::npos &&
+        !IsUrlPath(out) && !IsSystemActionPath(out)) {
+        wchar_t fullBuf[MAX_PATH * 4] = {};
+        DWORD n = GetFullPathNameW(out.c_str(), _countof(fullBuf), fullBuf, nullptr);
+        if (n > 0 && n < _countof(fullBuf)) {
+            return std::wstring(fullBuf, n);
+        }
+    }
+    return out;
+}
+
+std::wstring ShellHelper::TryConvertToAppRelativePath(const std::wstring& path, bool allowParentTraversal) {
+    if (path.empty() || IsUrlPath(path) || IsSystemActionPath(path) || IsAppRelativePath(path)) {
+        return path;
+    }
+
+    // 兼容带引号的命令行格式："C:\dir\app.exe" --arg
+    std::wstring work = path;
+    std::wstring tailArgs;
+    bool quoted = false;
+    if (!work.empty() && work.front() == L'"') {
+        size_t closeQ = work.find(L'"', 1);
+        if (closeQ != std::wstring::npos) {
+            quoted = true;
+            tailArgs = work.substr(closeQ + 1);
+            work = work.substr(1, closeQ - 1);
+        }
+    }
+
+    if (work.size() < 2 || work[1] != L':') {
+        return path; // 非盘符本地绝对路径不转换
+    }
+
+    wchar_t fullBuf[MAX_PATH * 4] = {};
+    DWORD nFull = GetFullPathNameW(work.c_str(), _countof(fullBuf), fullBuf, nullptr);
+    if (nFull == 0 || nFull >= _countof(fullBuf)) return path;
+    std::wstring fullPath(fullBuf, nFull);
+
+    std::wstring exeDir = GetExeDir();
+    wchar_t exeBuf[MAX_PATH * 4] = {};
+    DWORD nExe = GetFullPathNameW(exeDir.c_str(), _countof(exeBuf), exeBuf, nullptr);
+    if (nExe > 0 && nExe < _countof(exeBuf)) exeDir.assign(exeBuf, nExe);
+    while (exeDir.size() > 3 && (exeDir.back() == L'\\' || exeDir.back() == L'/')) {
+        exeDir.pop_back();
+    }
+
+    auto wrapResult = [&](const std::wstring& rel) -> std::wstring {
+        return quoted ? (L"\"" + rel + L"\"" + tailArgs) : (rel + tailArgs);
+    };
+
+    // 1. 严格位于软件当前目录及子目录内 -> %FR%\...
+    std::wstring prefix = exeDir;
+    if (!prefix.empty() && prefix.back() != L'\\') prefix.push_back(L'\\');
+    if (_wcsicmp(fullPath.c_str(), exeDir.c_str()) == 0) {
+        return wrapResult(L"%FR%\\");
+    }
+    if (fullPath.size() > prefix.size() &&
+        _wcsnicmp(fullPath.c_str(), prefix.c_str(), prefix.size()) == 0) {
+        return wrapResult(L"%FR%\\" + fullPath.substr(prefix.size()));
+    }
+
+    // 2. 允许上级目录穿越且同盘符 -> %FR%\..\...
+    if (allowParentTraversal &&
+        std::towupper(fullPath[0]) == std::towupper(exeDir[0])) {
+        wchar_t relBuf[MAX_PATH * 4] = {};
+        if (PathRelativePathToW(relBuf, exeDir.c_str(), FILE_ATTRIBUTE_DIRECTORY, fullPath.c_str(), 0)) {
+            std::wstring rel(relBuf);
+            if (rel.rfind(L".\\", 0) == 0) rel = rel.substr(2);
+            else if (rel == L".") rel.clear();
+            return wrapResult(L"%FR%\\" + rel);
+        }
+    }
+    return path;
+}
+
+bool ShellHelper::CanConvertToAppRelativePath(const std::wstring& path, bool allowParentTraversal) {
+    if (path.empty() || IsUrlPath(path) || IsSystemActionPath(path) || IsAppRelativePath(path)) {
+        return false;
+    }
+    std::wstring converted = TryConvertToAppRelativePath(path, allowParentTraversal);
+    return converted != path && IsAppRelativePath(converted);
 }
 
 bool ShellHelper::IsUrlPath(const std::wstring& path) {
@@ -71,7 +193,8 @@ bool ShellHelper::IsSystemActionPath(const std::wstring& path) {
 
 std::wstring ShellHelper::ResolveCommandExecutable(const std::wstring& cmd) {
     if (cmd.empty()) return L"";
-    if (PathExists(cmd)) return cmd;
+    std::wstring expanded = ExpandAppRelativePath(cmd);
+    if (PathExists(expanded)) return expanded;
 
     // 限定在 System32 / Windows / 系统 PATH 中查找，避免优先搜索当前目录导致同名劫持
     wchar_t sysDir[MAX_PATH] = {};
@@ -217,7 +340,8 @@ std::wstring ShellHelper::GetFileNameWithoutExt(const std::wstring& path) {
     }
     size_t slash = trimmed.find_last_of(L"\\/");
     std::wstring file = (slash == std::wstring::npos) ? trimmed : trimmed.substr(slash + 1);
-    DWORD attr = GetFileAttributesW(path.c_str());
+    std::wstring realPath = ExpandAppRelativePath(path);
+    DWORD attr = GetFileAttributesW(realPath.c_str());
     if (attr != INVALID_FILE_ATTRIBUTES && (attr & FILE_ATTRIBUTE_DIRECTORY)) {
         return file.empty() ? trimmed : file;
     }
@@ -309,13 +433,19 @@ LaunchItem ShellHelper::BuildItemFromPath(const std::wstring& inputPath, uint64_
     }
 
     if (item.workingDir.empty() && !item.targetPath.empty()) {
-        DWORD attr = GetFileAttributesW(item.targetPath.c_str());
+        std::wstring realTarget = ExpandAppRelativePath(item.targetPath);
+        DWORD attr = GetFileAttributesW(realTarget.c_str());
         if (attr != INVALID_FILE_ATTRIBUTES && (attr & FILE_ATTRIBUTE_DIRECTORY)) {
             item.workingDir = item.targetPath;
         } else {
             item.workingDir = GetParentDir(item.targetPath);
         }
     }
+
+    // 若拖入的文件位于软件当前目录及子目录内，自动转为 %FR%\ 相对路径
+    item.rawPath = TryConvertToAppRelativePath(item.rawPath, false);
+    item.targetPath = TryConvertToAppRelativePath(item.targetPath, false);
+    item.workingDir = TryConvertToAppRelativePath(item.workingDir, false);
 
     CheckItemExists(item);
     return item;
@@ -422,19 +552,22 @@ bool ShellHelper::Launch(const LaunchItem& item, HWND ownerHwnd, bool runAsAdmin
 
     // 策略：与资源管理器双击一致
     // 1. 如果是 .lnk 且原快捷方式仍存在，且未要求额外自定义参数、非强行 runas，直接由 Shell 执行 .lnk，保留完整 Shell 元数据
-    std::wstring rawExt = GetExtensionLower(item.rawPath);
-    if (!useAdmin && rawExt == L".lnk" && item.arguments.empty() && PathExists(item.rawPath)) {
-        fileToRun = item.rawPath;
-        if (!item.workingDir.empty() && PathExists(item.workingDir)) {
-            workDir = item.workingDir;
-        } else if (!item.targetPath.empty()) {
-            workDir = GetParentDir(item.targetPath);
+    std::wstring expRaw = ExpandAppRelativePath(item.rawPath);
+    std::wstring expTarget = ExpandAppRelativePath(item.targetPath);
+    std::wstring expWorkDir = ExpandAppRelativePath(item.workingDir);
+    std::wstring rawExt = GetExtensionLower(expRaw);
+    if (!useAdmin && rawExt == L".lnk" && item.arguments.empty() && PathExists(expRaw)) {
+        fileToRun = expRaw;
+        if (!expWorkDir.empty() && PathExists(expWorkDir)) {
+            workDir = expWorkDir;
+        } else if (!expTarget.empty()) {
+            workDir = GetParentDir(expTarget);
         }
     } else {
-        fileToRun = !item.targetPath.empty() ? item.targetPath : item.rawPath;
+        fileToRun = !expTarget.empty() ? expTarget : expRaw;
         args = item.arguments;
-        if (!item.workingDir.empty() && PathExists(item.workingDir)) {
-            workDir = item.workingDir;
+        if (!expWorkDir.empty() && PathExists(expWorkDir)) {
+            workDir = expWorkDir;
         } else {
             workDir = GetParentDir(fileToRun);
         }
@@ -465,7 +598,8 @@ bool ShellHelper::Launch(const LaunchItem& item, HWND ownerHwnd, bool runAsAdmin
 
 void ShellHelper::OpenContainingFolder(const std::wstring& path) {
     if (path.empty()) return;
-    std::wstring param = L"/select,\"" + path + L"\"";
+    std::wstring realPath = ExpandAppRelativePath(path);
+    std::wstring param = L"/select,\"" + realPath + L"\"";
     ShellExecuteW(nullptr, L"open", L"explorer.exe", param.c_str(), nullptr, SW_SHOWNORMAL);
 }
 
@@ -498,10 +632,11 @@ LRESULT CALLBACK ShellMenuProxyWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARA
 } // namespace
 
 bool ShellHelper::ShowExplorerContextMenu(HWND ownerHwnd, const std::wstring& filePath, POINT screenPt) {
-    if (filePath.empty() || !PathExists(filePath)) return false;
+    std::wstring realPath = ExpandAppRelativePath(filePath);
+    if (realPath.empty() || !PathExists(realPath)) return false;
 
     PIDLIST_ABSOLUTE pidlFull = nullptr;
-    if (FAILED(SHParseDisplayName(filePath.c_str(), nullptr, &pidlFull, 0, nullptr)) || !pidlFull) {
+    if (FAILED(SHParseDisplayName(realPath.c_str(), nullptr, &pidlFull, 0, nullptr)) || !pidlFull) {
         return false;
     }
 
@@ -582,15 +717,16 @@ bool ShellHelper::ExecuteFile(const std::wstring& filePath,
                               const std::wstring& args,
                               const std::wstring& workDir,
                               HWND ownerHwnd) {
-    if (filePath.empty()) return false;
-    std::wstring dir = workDir.empty() ? GetParentDir(filePath) : workDir;
+    std::wstring realFile = ExpandAppRelativePath(filePath);
+    if (realFile.empty()) return false;
+    std::wstring dir = workDir.empty() ? GetParentDir(realFile) : ExpandAppRelativePath(workDir);
 
     SHELLEXECUTEINFOW sei = {};
     sei.cbSize = sizeof(sei);
     sei.fMask = SEE_MASK_UNICODE | SEE_MASK_ASYNCOK;
     sei.hwnd = ownerHwnd;
     sei.lpVerb = nullptr;
-    sei.lpFile = filePath.c_str();
+    sei.lpFile = realFile.c_str();
     sei.lpParameters = args.empty() ? nullptr : args.c_str();
     sei.lpDirectory = dir.empty() ? nullptr : dir.c_str();
     sei.nShow = SW_SHOWNORMAL;

@@ -28,9 +28,10 @@ std::wstring IconCache::GetIconPngPath(uint64_t itemId) {
 }
 
 HBITMAP IconCache::ExtractShellHighResBitmap(const std::wstring& path, int targetPx) {
-    if (path.empty() || path.find(L',') != std::wstring::npos) return nullptr;
+    std::wstring realPath = ShellHelper::ExpandAppRelativePath(path);
+    if (realPath.empty() || realPath.find(L',') != std::wstring::npos) return nullptr;
     ComPtr<IShellItemImageFactory> factory;
-    if (FAILED(SHCreateItemFromParsingName(path.c_str(), nullptr, IID_PPV_ARGS(&factory))) || !factory) {
+    if (FAILED(SHCreateItemFromParsingName(realPath.c_str(), nullptr, IID_PPV_ARGS(&factory))) || !factory) {
         return nullptr;
     }
     SIZE sz = { targetPx, targetPx };
@@ -46,13 +47,14 @@ HBITMAP IconCache::ExtractShellHighResBitmap(const std::wstring& path, int targe
 }
 
 HICON IconCache::ExtractHighResHIcon(const std::wstring& path) {
-    if (path.empty()) return nullptr;
+    std::wstring realPath = ShellHelper::ExpandAppRelativePath(path);
+    if (realPath.empty()) return nullptr;
 
     // 支持 "dll路径,图标索引" 格式（用于系统功能图标，如 imageres.dll,-109 / shell32.dll,27）
-    size_t comma = path.rfind(L',');
-    if (comma != std::wstring::npos && comma + 1 < path.size()) {
-        std::wstring filePart = path.substr(0, comma);
-        std::wstring idxPart = path.substr(comma + 1);
+    size_t comma = realPath.rfind(L',');
+    if (comma != std::wstring::npos && comma + 1 < realPath.size()) {
+        std::wstring filePart = realPath.substr(0, comma);
+        std::wstring idxPart = realPath.substr(comma + 1);
         wchar_t* endPtr = nullptr;
         long iconIdx = wcstol(idxPart.c_str(), &endPtr, 10);
         if (endPtr && *endPtr == L'\0' && ShellHelper::PathExists(filePart)) {
@@ -69,7 +71,7 @@ HICON IconCache::ExtractHighResHIcon(const std::wstring& path) {
     }
 
     SHFILEINFOW sfi = {};
-    DWORD_PTR res = SHGetFileInfoW(path.c_str(), 0, &sfi, sizeof(sfi), SHGFI_SYSICONINDEX);
+    DWORD_PTR res = SHGetFileInfoW(realPath.c_str(), 0, &sfi, sizeof(sfi), SHGFI_SYSICONINDEX);
     if (res != 0) {
         // 优先尝试 SHIL_EXTRALARGE (48x48)，作为高清位图提取失败时的回退
         IImageList* pImgList = nullptr;
@@ -85,7 +87,7 @@ HICON IconCache::ExtractHighResHIcon(const std::wstring& path) {
 
     // 回退标准大图标 (32x32)
     SHFILEINFOW fallback = {};
-    if (SHGetFileInfoW(path.c_str(), 0, &fallback, sizeof(fallback), SHGFI_ICON | SHGFI_LARGEICON)) {
+    if (SHGetFileInfoW(realPath.c_str(), 0, &fallback, sizeof(fallback), SHGFI_ICON | SHGFI_LARGEICON)) {
         return fallback.hIcon;
     }
     return nullptr;
@@ -255,21 +257,22 @@ ID2D1Bitmap* IconCache::GetFileBitmap(ID2D1RenderTarget* rt, const std::wstring&
 }
 
 ID2D1Bitmap* IconCache::GetCustomIconBitmap(ID2D1RenderTarget* rt, const std::wstring& iconPath) {
-    if (!rt || iconPath.empty() || !ShellHelper::PathExists(iconPath)) return nullptr;
-    auto it = m_fileBitmaps.find(iconPath);
+    std::wstring realPath = ShellHelper::ExpandAppRelativePath(iconPath);
+    if (!rt || realPath.empty() || !ShellHelper::PathExists(realPath)) return nullptr;
+    auto it = m_fileBitmaps.find(realPath);
     if (it != m_fileBitmaps.end()) return it->second.Get();
 
-    std::wstring ext = ShellHelper::GetExtensionLower(iconPath);
+    std::wstring ext = ShellHelper::GetExtensionLower(realPath);
     if (ext == L".png" || ext == L".jpg" || ext == L".jpeg" || ext == L".bmp" || ext == L".ico") {
         Initialize();
-        ComPtr<ID2D1Bitmap> bmp = LoadBitmapFromPng(rt, iconPath);
+        ComPtr<ID2D1Bitmap> bmp = LoadBitmapFromPng(rt, realPath);
         if (bmp) {
             ID2D1Bitmap* raw = bmp.Get();
-            m_fileBitmaps[iconPath] = std::move(bmp);
+            m_fileBitmaps[realPath] = std::move(bmp);
             return raw;
         }
     }
-    return GetFileBitmap(rt, iconPath);
+    return GetFileBitmap(rt, realPath);
 }
 
 void IconCache::RemoveItem(uint64_t itemId) {

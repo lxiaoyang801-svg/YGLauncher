@@ -17,6 +17,11 @@ public:
     static bool PathExists(const std::wstring& path);
     static bool IsUrlPath(const std::wstring& path);
     static bool IsSystemActionPath(const std::wstring& path);
+    // 相对路径（%FR%\ 表示软件当前目录）检测、展开与转换
+    static bool IsAppRelativePath(const std::wstring& path);
+    static std::wstring ExpandAppRelativePath(const std::wstring& path);
+    static std::wstring TryConvertToAppRelativePath(const std::wstring& path, bool allowParentTraversal = false);
+    static bool CanConvertToAppRelativePath(const std::wstring& path, bool allowParentTraversal = true);
     static std::wstring ResolveCommandExecutable(const std::wstring& cmd);
     static std::wstring GetParentDir(const std::wstring& path);
     static std::wstring GetFileNameWithoutExt(const std::wstring& path);
