@@ -564,6 +564,35 @@ bool IsDesktopAutoArrangeEnabled() {
     return (flags & FWF_AUTOARRANGE) != 0;
 }
 
+size_t CountMatchedDesktopIcons(const std::vector<IconPosItem>& saved) {
+    if (saved.empty()) return 0;
+    ComPtr<IFolderView> view;
+    ComPtr<IShellFolder> folder;
+    if (!AcquireDesktopFolderView(view, folder)) return 0;
+
+    std::unordered_set<std::wstring> nameSet;
+    nameSet.reserve(saved.size());
+    for (const auto& it : saved) {
+        nameSet.insert(ToLowerW(it.name));
+    }
+
+    ComPtr<IEnumIDList> enumerator;
+    if (FAILED(view->Items(SVGIO_ALLVIEW, IID_PPV_ARGS(&enumerator))) || !enumerator) return 0;
+
+    size_t matched = 0;
+    PITEMID_CHILD pidl = nullptr;
+    ULONG fetched = 0;
+    while (enumerator->Next(1, &pidl, &fetched) == S_OK && fetched == 1) {
+        std::wstring name = GetPidlFileName(folder.Get(), pidl);
+        if (nameSet.find(ToLowerW(name)) != nameSet.end()) {
+            ++matched;
+        }
+        CoTaskMemFree(pidl);
+        pidl = nullptr;
+    }
+    return matched;
+}
+
 size_t RestoreDesktopIconPositions(const std::vector<IconPosItem>& saved, bool onlyIfDrifted = false) {
     if (saved.empty()) return 0;
     ComPtr<IFolderView> view;
@@ -1235,19 +1264,24 @@ LRESULT CALLBACK WorkerWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam
                 return 0;
             }
             ++g_restorePosPollTries;
-            size_t matched = RestoreDesktopIconPositions(g_pendingRestorePositions, false);
-            if (matched > 0 && matched == g_restoreLastMatched) {
+            // 先只读探测已刷新就绪的图标数量，避免在 Explorer F5 刷新（通常需 2~3 秒）完成前反复开关网格标志
+            size_t matched = CountMatchedDesktopIcons(g_pendingRestorePositions);
+            size_t totalSaved = g_pendingRestorePositions.size();
+            size_t expectedReady = std::max<size_t>(1, (totalSaved * 90) / 100);
+            if (matched >= expectedReady && matched == g_restoreLastMatched) {
                 ++g_restoreStableTicks;
             } else {
                 g_restoreLastMatched = matched;
                 g_restoreStableTicks = 0;
             }
-            bool allReady = (matched >= g_pendingRestorePositions.size());
-            bool settled  = (g_restoreStableTicks >= 3 && g_restorePosPollTries >= 4);
-            if (allReady || settled || g_restorePosPollTries >= 20) {
+            bool allReady = (matched >= totalSaved);
+            bool settled  = (matched >= expectedReady && g_restoreStableTicks >= 3);
+            bool timedOut = (g_restorePosPollTries >= 40); // 最长等待 6 秒，充分覆盖 Explorer 异步刷新耗时
+            if (allReady || settled || timedOut) {
                 KillTimer(hwnd, kTimerRestorePos);
-                // 500ms 后做一次幂等校准（仅在存在偏差 > 2px 时重设），彻底抵消 Explorer 尾帧重排
-                SetTimer(hwnd, kTimerRestorePosFinal, 500, nullptr);
+                RestoreDesktopIconPositions(g_pendingRestorePositions, false);
+                // 600ms 后做一次幂等校准（仅在存在偏差 > 2px 时重设），彻底抵消尾帧重排
+                SetTimer(hwnd, kTimerRestorePosFinal, 600, nullptr);
             }
             return 0;
         }
