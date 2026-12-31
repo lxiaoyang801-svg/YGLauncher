@@ -35,3 +35,7 @@ data/
 Thumbs.db
 Desktop.ini
 .DS_Store
+
+# 本地参考资料与编辑器工作目录
+参考/
+.workbuddy/
