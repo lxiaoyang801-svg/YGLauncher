@@ -1211,11 +1211,9 @@ void MainWindow::OnPaint() {
                                        m_dragCurX + w * 0.5f, m_dragCurY + h * 0.5f);
         D2D1_RECT_F shadow = OffsetRectF(card, 0.0f, 3.0f);
         rt->FillRoundedRectangle(D2D1::RoundedRect(shadow, 9.0f, 9.0f),
-                                 m_renderer.Brush(D2DRenderer::Hex(0x000000, 0.16f)));
+                                 m_renderer.Brush(D2DRenderer::Hex(0x000000, 0.14f)));
         rt->FillRoundedRectangle(D2D1::RoundedRect(card, 8.0f, 8.0f),
-                                 m_renderer.Brush(D2DRenderer::Hex(pal.cardBg, 0.94f)));
-        rt->DrawRoundedRectangle(D2D1::RoundedRect(card, 8.0f, 8.0f),
-                                 m_renderer.Brush(D2DRenderer::Hex(pal.accent, 0.95f)), 1.5f);
+                                 m_renderer.Brush(D2DRenderer::Hex(pal.cardBg, 0.92f)));
 
         const auto& ref = m_visibleItems[m_pressItemIdx];
         if (ref.groupIndex >= 0 && ref.groupIndex < static_cast<int>(m_config.groups.size()) &&
@@ -1258,11 +1256,9 @@ void MainWindow::OnPaint() {
         D2D1_RECT_F card = D2D1::RectF(m_dragCurX - w * 0.5f, m_dragCurY - h * 0.5f,
                                        m_dragCurX + w * 0.5f, m_dragCurY + h * 0.5f);
         rt->FillRoundedRectangle(D2D1::RoundedRect(OffsetRectF(card, 0.0f, 2.0f), 7.0f, 7.0f),
-                                 m_renderer.Brush(D2DRenderer::Hex(0x000000, 0.14f)));
+                                 m_renderer.Brush(D2DRenderer::Hex(0x000000, 0.12f)));
         rt->FillRoundedRectangle(D2D1::RoundedRect(card, 6.0f, 6.0f),
-                                 m_renderer.Brush(D2DRenderer::Hex(pal.cardBg, 0.94f)));
-        rt->DrawRoundedRectangle(D2D1::RoundedRect(card, 6.0f, 6.0f),
-                                 m_renderer.Brush(D2DRenderer::Hex(pal.accent, 0.95f)), 1.4f);
+                                 m_renderer.Brush(D2DRenderer::Hex(pal.cardBg, 0.92f)));
         D2D1_RECT_F textRect = card;
         IDWriteTextFormat* fmt = m_renderer.TabFormat(true);
         if (m_config.groupPosition == GroupPosition::Left) {
@@ -1285,11 +1281,11 @@ void MainWindow::OnPaint() {
             D2D1_RECT_F card = D2D1::RectF(m_dragCurX - w * 0.5f, m_dragCurY - h * 0.5f,
                                            m_dragCurX + w * 0.5f, m_dragCurY + h * 0.5f);
             rt->FillRoundedRectangle(D2D1::RoundedRect(OffsetRectF(card, 0.0f, 2.0f), 7.0f, 7.0f),
-                                     m_renderer.Brush(D2DRenderer::Hex(0x000000, 0.14f)));
+                                     m_renderer.Brush(D2DRenderer::Hex(0x000000, 0.12f)));
             rt->FillRoundedRectangle(D2D1::RoundedRect(card, 6.0f, 6.0f),
-                                     m_renderer.Brush(D2DRenderer::Hex(pal.selectedBg, 0.95f)));
+                                     m_renderer.Brush(D2DRenderer::Hex(pal.cardBg, 0.94f)));
             rt->DrawRoundedRectangle(D2D1::RoundedRect(card, 6.0f, 6.0f),
-                                     m_renderer.Brush(D2DRenderer::Hex(pal.accent, 0.95f)), 1.4f);
+                                     m_renderer.Brush(D2DRenderer::Hex(pal.border, 0.90f)), 0.9f);
 
             std::wstring customIcon;
             auto itMeta = m_config.pluginCustomMeta.find(entry.id);
@@ -1422,9 +1418,7 @@ void MainWindow::DrawGroupBar(ID2D1HwndRenderTarget* rt, const ThemePalette& pal
                 slot = m_groupTabRects[m_dragTargetIdx];
             }
             rt->FillRoundedRectangle(D2D1::RoundedRect(slot, 6.0f, 6.0f),
-                                     m_renderer.Brush(D2DRenderer::Hex(pal.accent, 0.10f)));
-            rt->DrawRoundedRectangle(D2D1::RoundedRect(slot, 6.0f, 6.0f),
-                                     m_renderer.Brush(D2DRenderer::Hex(pal.accent, 0.45f)), 1.0f);
+                                     m_renderer.Brush(D2DRenderer::Hex(pal.hoverBg, 0.55f)));
             continue;
         }
         bool active = (static_cast<int>(i) == m_config.activeGroupIndex) && m_searchQuery.empty();
@@ -1491,9 +1485,7 @@ void MainWindow::DrawItemGrid(ID2D1HwndRenderTarget* rt, const ThemePalette& pal
                 if (slot.bottom >= m_rcGrid.top && slot.top <= m_rcGrid.bottom) {
                     D2D1_RECT_F bg = D2D1::RectF(slot.left + 3.0f, slot.top + 2.0f, slot.right - 3.0f, slot.bottom - 2.0f);
                     rt->FillRoundedRectangle(D2D1::RoundedRect(bg, 8.0f, 8.0f),
-                                             m_renderer.Brush(D2DRenderer::Hex(pal.accent, 0.10f)));
-                    rt->DrawRoundedRectangle(D2D1::RoundedRect(bg, 8.0f, 8.0f),
-                                             m_renderer.Brush(D2DRenderer::Hex(pal.accent, 0.50f)), 1.2f);
+                                             m_renderer.Brush(D2DRenderer::Hex(pal.hoverBg, 0.55f)));
                 }
             }
             continue;
@@ -1621,9 +1613,7 @@ void MainWindow::DrawPluginBar(ID2D1HwndRenderTarget* rt, const ThemePalette& pa
                 slot = m_pluginItemRects[m_dragTargetIdx];
             }
             rt->FillRoundedRectangle(D2D1::RoundedRect(slot, 6.0f, 6.0f),
-                                     m_renderer.Brush(D2DRenderer::Hex(pal.accent, 0.10f)));
-            rt->DrawRoundedRectangle(D2D1::RoundedRect(slot, 6.0f, 6.0f),
-                                     m_renderer.Brush(D2DRenderer::Hex(pal.accent, 0.50f)), 1.1f);
+                                     m_renderer.Brush(D2DRenderer::Hex(pal.hoverBg, 0.55f)));
             continue;
         }
         size_t entryIdx = m_visiblePluginIndices[i];
