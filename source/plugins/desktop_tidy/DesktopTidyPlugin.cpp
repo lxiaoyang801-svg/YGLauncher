@@ -55,9 +55,11 @@ ComPtr<IDWriteTextFormat> g_fmtDetail;
 ComPtr<ID2D1HwndRenderTarget> g_rt;
 ComPtr<ID2D1SolidColorBrush> g_brush;
 
-constexpr UINT_PTR kTimerToastClose = 301;
-constexpr UINT_PTR kTimerRestorePos = 302;
-constexpr UINT_PTR kTimerIdleTrim   = 303;
+constexpr UINT_PTR kTimerToastClose      = 301;
+constexpr UINT_PTR kTimerRestorePos      = 302;
+constexpr UINT_PTR kTimerIdleTrim        = 303;
+constexpr UINT_PTR kTimerRestorePosFinal = 304;
+int g_restorePosPollTries = 0;
 
 struct IconPosItem {
     std::wstring name;
@@ -538,11 +540,22 @@ std::vector<IconPosItem> CaptureDesktopIconPositions() {
     return result;
 }
 
-void RestoreDesktopIconPositions(const std::vector<IconPosItem>& saved) {
-    if (saved.empty()) return;
+bool IsDesktopAutoArrangeEnabled() {
     ComPtr<IFolderView> view;
     ComPtr<IShellFolder> folder;
-    if (!AcquireDesktopFolderView(view, folder)) return;
+    if (!AcquireDesktopFolderView(view, folder)) return false;
+    ComPtr<IFolderView2> view2;
+    if (FAILED(view.As(&view2))) return false;
+    DWORD flags = 0;
+    if (FAILED(view2->GetCurrentFolderFlags(&flags))) return false;
+    return (flags & FWF_AUTOARRANGE) != 0;
+}
+
+size_t RestoreDesktopIconPositions(const std::vector<IconPosItem>& saved) {
+    if (saved.empty()) return 0;
+    ComPtr<IFolderView> view;
+    ComPtr<IShellFolder> folder;
+    if (!AcquireDesktopFolderView(view, folder)) return 0;
 
     std::unordered_map<std::wstring, POINT> posMap;
     posMap.reserve(saved.size());
@@ -551,7 +564,7 @@ void RestoreDesktopIconPositions(const std::vector<IconPosItem>& saved) {
     }
 
     ComPtr<IEnumIDList> enumerator;
-    if (FAILED(view->Items(SVGIO_ALLVIEW, IID_PPV_ARGS(&enumerator))) || !enumerator) return;
+    if (FAILED(view->Items(SVGIO_ALLVIEW, IID_PPV_ARGS(&enumerator))) || !enumerator) return 0;
 
     std::vector<PITEMID_CHILD> pidls;
     std::vector<POINT> pts;
@@ -569,12 +582,14 @@ void RestoreDesktopIconPositions(const std::vector<IconPosItem>& saved) {
         pidl = nullptr;
     }
 
+    size_t matched = pidls.size();
     if (!pidls.empty()) {
         std::vector<PCUITEMID_CHILD> constPidls(pidls.begin(), pidls.end());
         view->SelectAndPositionItems(static_cast<UINT>(constPidls.size()),
                                      constPidls.data(), pts.data(), SVSI_POSITIONITEM);
     }
     for (auto* p : pidls) CoTaskMemFree(p);
+    return matched;
 }
 
 // ==================== 目录枚举与归档文件夹命名 ====================
@@ -978,32 +993,46 @@ void DoRestoreDesktop(TidyState& st) {
         }
     }
 
-    // 2. 若期间有新建内容（个人或公共桌面），准备 bakdesk_YYYYMMDD 归档目录并移入个人桌面新增项
+    // 2. 若期间有新建项，先暂移到同盘临时归档目录（防同名冲突且不提前抢占桌面 (0,0) 坐标槽位）
     std::wstring bakFolderName;
     std::wstring bakFolderPath;
+    std::wstring stagingBak;
     size_t archivedCount = 0;
+    std::vector<std::wstring> vaultItems = ListDirEntries(st.vaultDir);
+
     if (!newItems.empty() || !newPubItems.empty()) {
         bakFolderName = CreateUniqueBackupFolderName(desktopDir);
         bakFolderPath = JoinPath(desktopDir, bakFolderName);
-        if (!newItems.empty() && CreateDirectoryW(bakFolderPath.c_str(), nullptr)) {
-            for (const auto& name : newItems) {
-                std::wstring src = JoinPath(desktopDir, name);
-                std::wstring dst = MakeUniqueDestPath(bakFolderPath, name);
-                if (MoveFileExW(src.c_str(), dst.c_str(), 0)) {
-                    ++archivedCount;
+        if (!newItems.empty()) {
+            CreateDirectoryW(st.vaultDir.c_str(), nullptr);
+            stagingBak = JoinPath(st.vaultDir, L".yg_bak_staging");
+            if (CreateDirectoryW(stagingBak.c_str(), nullptr)) {
+                for (const auto& name : newItems) {
+                    std::wstring src = JoinPath(desktopDir, name);
+                    std::wstring dst = MakeUniqueDestPath(stagingBak, name);
+                    if (MoveFileExW(src.c_str(), dst.c_str(), 0)) {
+                        ++archivedCount;
+                    }
                 }
             }
         }
     }
 
     // 3. 将个人桌面收纳箱内所有原文件/文件夹 100% 移回桌面
-    std::vector<std::wstring> vaultItems = ListDirEntries(st.vaultDir);
     size_t restoredCount = 0;
     for (const auto& name : vaultItems) {
+        if (_wcsicmp(name.c_str(), L".yg_bak_staging") == 0) continue;
         std::wstring src = JoinPath(st.vaultDir, name);
         std::wstring dst = MakeUniqueDestPath(desktopDir, name);
         if (MoveFileExW(src.c_str(), dst.c_str(), 0)) {
             ++restoredCount;
+        }
+    }
+    if (!stagingBak.empty()) {
+        if (archivedCount > 0) {
+            MoveFileExW(stagingBak.c_str(), bakFolderPath.c_str(), 0);
+        } else {
+            RemoveDirectoryW(stagingBak.c_str());
         }
     }
     std::vector<std::wstring> remainUser = ListDirEntries(st.vaultDir);
@@ -1102,12 +1131,19 @@ void DoRestoreDesktop(TidyState& st) {
     } else if (archivedCount > 0 && !bakFolderName.empty()) {
         detail += L" · 新增 " + std::to_wstring(archivedCount) + L" 项已归档至 " + bakFolderName;
     }
+    if (IsDesktopAutoArrangeEnabled()) {
+        detail += L"（系统已开自动排列）";
+    }
     PostTidyResultToUi(L"桌面已恢复原状", detail, false, !restorePositions.empty(), std::move(restorePositions));
 }
 
 void ToggleDesktopTidy() {
     // 防重入 + 放入工作线程执行（避免等待 UAC 期间阻塞主线程心跳被误判卡死禁用）
     if (g_tidyBusy.exchange(true)) return;
+    if (g_workerHwnd && IsWindow(g_workerHwnd)) {
+        KillTimer(g_workerHwnd, kTimerRestorePos);
+        KillTimer(g_workerHwnd, kTimerRestorePosFinal);
+    }
     if (g_tidyThread.joinable()) g_tidyThread.join();
     g_tidyThread = std::thread([]() {
         CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);
@@ -1123,7 +1159,7 @@ void ToggleDesktopTidy() {
     });
 }
 
-// ==================== 隐藏定时器窗口（结果回传 + 坐标延迟还原 + 30 秒空闲瘦身） ====================
+// ==================== 隐藏定时器窗口（结果回传 + 轮询就绪坐标还原 + 30 秒空闲瘦身） ====================
 
 LRESULT CALLBACK WorkerWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
     if (msg == kMsgTidyDone) {
@@ -1134,7 +1170,9 @@ LRESULT CALLBACK WorkerWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam
         }
         if (res.scheduleRestorePos && !res.restorePositions.empty()) {
             g_pendingRestorePositions = std::move(res.restorePositions);
-            SetTimer(hwnd, kTimerRestorePos, 300, nullptr);
+            g_restorePosPollTries = 0;
+            KillTimer(hwnd, kTimerRestorePosFinal);
+            SetTimer(hwnd, kTimerRestorePos, 150, nullptr);
         }
         if (!res.title.empty()) {
             ShowToast(res.title, res.detail, res.isHiddenState);
@@ -1143,10 +1181,26 @@ LRESULT CALLBACK WorkerWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam
     }
     if (msg == WM_TIMER) {
         if (wParam == kTimerRestorePos) {
-            KillTimer(hwnd, kTimerRestorePos);
+            if (g_pendingRestorePositions.empty()) {
+                KillTimer(hwnd, kTimerRestorePos);
+                return 0;
+            }
+            ++g_restorePosPollTries;
+            size_t matched = RestoreDesktopIconPositions(g_pendingRestorePositions);
+            size_t targetNeed = std::max<size_t>(1, (g_pendingRestorePositions.size() * 85) / 100);
+            if (matched >= targetNeed || g_restorePosPollTries >= 15) {
+                KillTimer(hwnd, kTimerRestorePos);
+                // 400ms 后二次校准，彻底抵消 Explorer 异步刷新尾帧重排
+                SetTimer(hwnd, kTimerRestorePosFinal, 400, nullptr);
+            }
+            return 0;
+        }
+        if (wParam == kTimerRestorePosFinal) {
+            KillTimer(hwnd, kTimerRestorePosFinal);
             if (!g_pendingRestorePositions.empty()) {
                 RestoreDesktopIconPositions(g_pendingRestorePositions);
                 g_pendingRestorePositions.clear();
+                g_pendingRestorePositions.shrink_to_fit();
             }
             return 0;
         }
@@ -1205,6 +1259,7 @@ void WINAPI PluginOnUnload() {
     CloseToast();
     if (g_workerHwnd && IsWindow(g_workerHwnd)) {
         KillTimer(g_workerHwnd, kTimerRestorePos);
+        KillTimer(g_workerHwnd, kTimerRestorePosFinal);
         KillTimer(g_workerHwnd, kTimerIdleTrim);
         DestroyWindow(g_workerHwnd);
     }

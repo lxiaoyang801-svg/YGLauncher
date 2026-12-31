@@ -4,6 +4,7 @@
 #include "ui/Theme.h"
 #include <commctrl.h>
 #include <commdlg.h>
+#include <uxtheme.h>
 #include <dwmapi.h>
 #include <shellapi.h>
 #include <shobjidl.h>
@@ -526,6 +527,10 @@ LRESULT CALLBACK EditItemDlgProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPar
             WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_AUTOCHECKBOX,
             S(20), S(y), S(200), S(22), hwnd,
             reinterpret_cast<HMENU>(static_cast<INT_PTR>(kEditIdAdmin)), cs->hInstance, nullptr);
+        // 深色模式下禁用 uxtheme 浅色覆写，使 WM_CTLCOLORSTATIC 的亮白文字与深色背景正确生效（复用已有画刷，零 GDI 泄漏）
+        if (st->vis.isDark) {
+            SetWindowTheme(st->hAdmin, L"", L"");
+        }
         SendMessageW(st->hAdmin, WM_SETFONT, reinterpret_cast<WPARAM>(st->hFont), TRUE);
         SendMessageW(st->hAdmin, BM_SETCHECK, (!st->isUrlMode && st->item.runAsAdmin) ? BST_CHECKED : BST_UNCHECKED, 0);
         if (st->isUrlMode) EnableWindow(st->hAdmin, FALSE);

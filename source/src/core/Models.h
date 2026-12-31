@@ -163,6 +163,7 @@ struct AppConfig {
     std::vector<std::wstring> customPluginPaths;
     std::vector<std::wstring> disabledPluginPaths; // 已卸载/不加载插件名单（保留原文件不删除）
     std::vector<std::wstring> pausedPluginPaths;   // 已禁用插件名单（仍保留在设置列表，可随时重新启用）
+    std::vector<std::wstring> pluginOrder;         // 插件栏自定义拖动排序（按插件 ID）
     std::unordered_map<std::wstring, HotkeyBinding> pluginHotkeys; // 插件ID/路径 -> 快捷键
 };
 

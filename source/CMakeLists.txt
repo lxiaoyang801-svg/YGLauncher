@@ -61,6 +61,7 @@ target_link_libraries(YGLauncher PRIVATE
     gdi32
     user32
     advapi32
+    uxtheme
 )
 
 if(MSVC)

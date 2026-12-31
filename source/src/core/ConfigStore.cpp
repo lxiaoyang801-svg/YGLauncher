@@ -422,6 +422,14 @@ bool ConfigStore::LoadFromFile(const std::wstring& filePath, AppConfig& outConfi
         }
     }
 
+    if (const auto* pOrd = root.get("pluginOrder"); pOrd && pOrd->type == JsonVal::Array) {
+        for (const auto& v : pOrd->a) {
+            if (v.type == JsonVal::String && !v.s.empty()) {
+                cfg.pluginOrder.push_back(ShellHelper::Utf8ToWide(v.s));
+            }
+        }
+    }
+
     if (cfg.groups.empty()) {
         // 仅补充一个空默认分组，绝不清空刚解析出的外观/快捷键/插件配置
         Group defGrp;
@@ -529,6 +537,12 @@ bool ConfigStore::SaveToFileAtomic(const std::wstring& filePath, const AppConfig
             << (++pmIdx < config.pluginCustomMeta.size() ? "," : "") << "\n";
     }
     oss << "  },\n";
+
+    oss << "  \"pluginOrder\": [";
+    for (size_t i = 0; i < config.pluginOrder.size(); ++i) {
+        oss << EscapeJson(config.pluginOrder[i]) << (i + 1 < config.pluginOrder.size() ? ", " : "");
+    }
+    oss << "],\n";
 
     oss << "  \"groups\": [\n";
     for (size_t gi = 0; gi < config.groups.size(); ++gi) {

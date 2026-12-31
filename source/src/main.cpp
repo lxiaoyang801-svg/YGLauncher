@@ -51,8 +51,8 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR lpCmdLine, int) {
         return 0;
     }
 
-    // 3. 初始化 COM 与通用控件
-    CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);
+    // 3. 初始化 OLE（含 STA COM，支持 RegisterDragDrop 浏览器网址与文件拖放）与通用控件
+    OleInitialize(nullptr);
     INITCOMMONCONTROLSEX icc = { sizeof(icc), ICC_STANDARD_CLASSES };
     InitCommonControlsEx(&icc);
 
@@ -69,7 +69,7 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR lpCmdLine, int) {
         exitCode = static_cast<int>(msg.wParam);
     }
 
-    CoUninitialize();
+    OleUninitialize();
     if (hMutex) CloseHandle(hMutex);
     return exitCode;
 }

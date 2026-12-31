@@ -5,12 +5,14 @@
 #include "ui/Dialogs.h"
 
 #include <dwmapi.h>
+#include <ole2.h>
 #include <psapi.h>
 #include <shellapi.h>
 #include <shlobj.h>
 #include <shlwapi.h>
 #include <windowsx.h>
 #include <algorithm>
+#include <atomic>
 #include <cmath>
 #include <cwctype>
 
@@ -39,6 +41,206 @@ constexpr int kSearchEditId = 2001;
 bool PointInRect(float x, float y, const D2D1_RECT_F& r) {
     return x >= r.left && x <= r.right && y >= r.top && y <= r.bottom;
 }
+
+D2D1_RECT_F OffsetRectF(const D2D1_RECT_F& r, float dx, float dy) {
+    return D2D1::RectF(r.left + dx, r.top + dy, r.right + dx, r.bottom + dy);
+}
+
+// 从全局内存安全读取带长度上限的宽字符串（防无 '\0' 结尾的畸形剪贴板数据越界读）
+std::wstring ReadSafeWideFromHGlobal(HGLOBAL hMem, size_t maxChars = 2048) {
+    if (!hMem) return {};
+    SIZE_T byteSz = GlobalSize(hMem);
+    if (byteSz < sizeof(wchar_t)) return {};
+    size_t capChars = std::min<size_t>(byteSz / sizeof(wchar_t), maxChars);
+    const wchar_t* ptr = static_cast<const wchar_t*>(GlobalLock(hMem));
+    if (!ptr) return {};
+    size_t len = wcsnlen(ptr, capChars);
+    std::wstring res(ptr, len);
+    GlobalUnlock(hMem);
+    return res;
+}
+
+// 规范化浏览器拖入的网址文本（支持直接双击全选地址栏无协议头域名如 www.baidu.com / github.com/xxx）
+bool NormalizeDroppedUrl(const std::wstring& raw, std::wstring& outUrl, std::wstring& outTitle) {
+    std::wstring s = raw;
+    // 只取第一行并去除首尾空白
+    size_t nl = s.find_first_of(L"\r\n");
+    if (nl != std::wstring::npos) s.resize(nl);
+    while (!s.empty() && iswspace(s.front())) s.erase(s.begin());
+    while (!s.empty() && iswspace(s.back())) s.pop_back();
+    if (s.empty() || s.size() > 2048) return false;
+    // 排除带空格的普通句子（网址不应含空格）
+    if (s.find(L' ') != std::wstring::npos || s.find(L'\t') != std::wstring::npos) return false;
+
+    std::wstring low = s;
+    std::transform(low.begin(), low.end(), low.begin(), [](wchar_t c) { return static_cast<wchar_t>(towlower(c)); });
+    bool hasScheme = (low.rfind(L"http://", 0) == 0 || low.rfind(L"https://", 0) == 0);
+    if (hasScheme) {
+        outUrl = s;
+    } else if (low.rfind(L"www.", 0) == 0) {
+        outUrl = L"https://" + s;
+    } else {
+        // 识别常见裸域名（如 github.com、zhihu.com/question/123、localhost:8080）
+        size_t slash = s.find(L'/');
+        std::wstring host = (slash == std::wstring::npos) ? s : s.substr(0, slash);
+        size_t dot = host.rfind(L'.');
+        bool looksLikeHost = (dot != std::wstring::npos && dot > 0 && dot + 2 <= host.size());
+        if (!looksLikeHost && low.rfind(L"localhost:", 0) != 0) return false;
+        // 排除本地磁盘路径（如 C:\foo.exe）
+        if (s.size() >= 2 && s[1] == L':' && (s.size() < 3 || s[2] == L'\\' || s[2] == L'/')) return false;
+        outUrl = L"https://" + s;
+    }
+
+    // 提取简洁主机名作默认标题
+    size_t schemePos = outUrl.find(L"://");
+    size_t hostStart = (schemePos == std::wstring::npos) ? 0 : (schemePos + 3);
+    size_t hostEnd = outUrl.find_first_of(L"/?#", hostStart);
+    std::wstring host = (hostEnd == std::wstring::npos) ? outUrl.substr(hostStart) : outUrl.substr(hostStart, hostEnd - hostStart);
+    if (host.size() > 4 && _wcsnicmp(host.c_str(), L"www.", 4) == 0) host.erase(0, 4);
+    outTitle = host.empty() ? L"新网址" : host;
+    return true;
+}
+
+// 轻量 OLE IDropTarget：支持从浏览器拖入网址（CFSTR_INETURLW / CF_UNICODETEXT）并完全兼容 CF_HDROP 文件拖入
+class MainWindowDropTarget final : public IDropTarget {
+public:
+    explicit MainWindowDropTarget(MainWindow* owner)
+        : m_owner(owner),
+          m_cfInetUrlW(static_cast<CLIPFORMAT>(RegisterClipboardFormatW(CFSTR_INETURLW))) {}
+
+    void Detach() { m_owner = nullptr; }
+
+    HRESULT STDMETHODCALLTYPE QueryInterface(REFIID riid, void** ppv) override {
+        if (!ppv) return E_POINTER;
+        if (riid == IID_IUnknown || riid == IID_IDropTarget) {
+            *ppv = static_cast<IDropTarget*>(this);
+            AddRef();
+            return S_OK;
+        }
+        *ppv = nullptr;
+        return E_NOINTERFACE;
+    }
+    ULONG STDMETHODCALLTYPE AddRef() override { return static_cast<ULONG>(++m_refCount); }
+    ULONG STDMETHODCALLTYPE Release() override {
+        ULONG c = static_cast<ULONG>(--m_refCount);
+        if (c == 0) delete this;
+        return c;
+    }
+
+    HRESULT STDMETHODCALLTYPE DragEnter(IDataObject* pDataObj, DWORD, POINTL pt, DWORD* pdwEffect) override {
+        m_canAccept = false;
+        if (m_owner && pDataObj) {
+            FORMATETC feDrop = { CF_HDROP, nullptr, DVASPECT_CONTENT, -1, TYMED_HGLOBAL };
+            FORMATETC feUrl  = { m_cfInetUrlW, nullptr, DVASPECT_CONTENT, -1, TYMED_HGLOBAL };
+            FORMATETC feTxt  = { CF_UNICODETEXT, nullptr, DVASPECT_CONTENT, -1, TYMED_HGLOBAL };
+            if (pDataObj->QueryGetData(&feDrop) == S_OK ||
+                (m_cfInetUrlW != 0 && pDataObj->QueryGetData(&feUrl) == S_OK) ||
+                pDataObj->QueryGetData(&feTxt) == S_OK) {
+                m_canAccept = true;
+            }
+        }
+        UpdateHover(pt);
+        if (pdwEffect) *pdwEffect = m_canAccept ? DROPEFFECT_COPY : DROPEFFECT_NONE;
+        return S_OK;
+    }
+
+    HRESULT STDMETHODCALLTYPE DragOver(DWORD, POINTL pt, DWORD* pdwEffect) override {
+        UpdateHover(pt);
+        if (pdwEffect) *pdwEffect = m_canAccept ? DROPEFFECT_COPY : DROPEFFECT_NONE;
+        return S_OK;
+    }
+
+    HRESULT STDMETHODCALLTYPE DragLeave() override {
+        m_canAccept = false;
+        if (m_owner) m_owner->SetOleDropHoverPluginBar(false);
+        return S_OK;
+    }
+
+    HRESULT STDMETHODCALLTYPE Drop(IDataObject* pDataObj, DWORD, POINTL pt, DWORD* pdwEffect) override {
+        if (m_owner) m_owner->SetOleDropHoverPluginBar(false);
+        if (!m_owner || !pDataObj) {
+            if (pdwEffect) *pdwEffect = DROPEFFECT_NONE;
+            return S_OK;
+        }
+        HWND hwnd = m_owner->Handle();
+        POINT cli = { pt.x, pt.y };
+        if (hwnd) ScreenToClient(hwnd, &cli);
+        UINT dpi = hwnd ? GetDpiForWindow(hwnd) : 96;
+        float dropYDip = static_cast<float>(cli.y) * 96.0f / static_cast<float>(dpi > 0 ? dpi : 96);
+
+        // 1. 优先处理文件/文件夹拖放（CF_HDROP）
+        FORMATETC feDrop = { CF_HDROP, nullptr, DVASPECT_CONTENT, -1, TYMED_HGLOBAL };
+        STGMEDIUM stg = {};
+        if (SUCCEEDED(pDataObj->GetData(&feDrop, &stg))) {
+            HDROP hDrop = static_cast<HDROP>(GlobalLock(stg.hGlobal));
+            std::vector<std::wstring> paths;
+            if (hDrop) {
+                UINT count = DragQueryFileW(hDrop, 0xFFFFFFFF, nullptr, 0);
+                paths.reserve(count);
+                for (UINT i = 0; i < count; ++i) {
+                    UINT len = DragQueryFileW(hDrop, i, nullptr, 0);
+                    std::wstring p(len, L'\0');
+                    DragQueryFileW(hDrop, i, &p[0], len + 1);
+                    paths.push_back(std::move(p));
+                }
+                GlobalUnlock(stg.hGlobal);
+            }
+            ReleaseStgMedium(&stg);
+            if (!paths.empty()) {
+                m_owner->OnOleDropFiles(paths, dropYDip);
+                if (pdwEffect) *pdwEffect = DROPEFFECT_COPY;
+                return S_OK;
+            }
+        }
+
+        // 2. 处理浏览器拖入的网址（CFSTR_INETURLW 或双击全选地址栏文本 CF_UNICODETEXT）
+        std::wstring urlRaw;
+        if (m_cfInetUrlW != 0) {
+            FORMATETC feUrl = { m_cfInetUrlW, nullptr, DVASPECT_CONTENT, -1, TYMED_HGLOBAL };
+            STGMEDIUM stgUrl = {};
+            if (SUCCEEDED(pDataObj->GetData(&feUrl, &stgUrl))) {
+                urlRaw = ReadSafeWideFromHGlobal(stgUrl.hGlobal);
+                ReleaseStgMedium(&stgUrl);
+            }
+        }
+        if (urlRaw.empty()) {
+            FORMATETC feTxt = { CF_UNICODETEXT, nullptr, DVASPECT_CONTENT, -1, TYMED_HGLOBAL };
+            STGMEDIUM stgTxt = {};
+            if (SUCCEEDED(pDataObj->GetData(&feTxt, &stgTxt))) {
+                urlRaw = ReadSafeWideFromHGlobal(stgTxt.hGlobal);
+                ReleaseStgMedium(&stgTxt);
+            }
+        }
+
+        if (!urlRaw.empty()) {
+            m_owner->OnOleDropUrlText(urlRaw, dropYDip);
+            if (pdwEffect) *pdwEffect = DROPEFFECT_COPY;
+            return S_OK;
+        }
+        if (pdwEffect) *pdwEffect = DROPEFFECT_NONE;
+        return S_OK;
+    }
+
+private:
+    void UpdateHover(POINTL pt) {
+        if (!m_owner || !m_canAccept) return;
+        HWND hwnd = m_owner->Handle();
+        if (!hwnd) return;
+        POINT cli = { pt.x, pt.y };
+        ScreenToClient(hwnd, &cli);
+        RECT cr = {};
+        GetClientRect(hwnd, &cr);
+        UINT dpi = GetDpiForWindow(hwnd);
+        float yDip = static_cast<float>(cli.y) * 96.0f / static_cast<float>(dpi > 0 ? dpi : 96);
+        float hDip = static_cast<float>(cr.bottom - cr.top) * 96.0f / static_cast<float>(dpi > 0 ? dpi : 96);
+        m_owner->SetOleDropHoverPluginBar(yDip >= hDip - kPluginBarHeightDip);
+    }
+
+    std::atomic<LONG> m_refCount{ 1 };
+    MainWindow* m_owner = nullptr;
+    bool m_canAccept = false;
+    CLIPFORMAT m_cfInetUrlW = 0;
+};
 
 std::wstring ToLowerStr(const std::wstring& s) {
     std::wstring out = s;
@@ -233,6 +435,14 @@ bool MainWindow::Create(HINSTANCE hInstance, bool startMinimized) {
     ChangeWindowMessageFilterEx(m_hwnd, 0x0049 /*WM_COPYGLOBALDATA*/, MSGFLT_ALLOW, nullptr);
 
     m_dpi = QueryWindowDpi();
+    // 注册 OLE IDropTarget，支持浏览器双击全选拖入网址与文件/文件夹拖放
+    auto* dt = new MainWindowDropTarget(this);
+    if (SUCCEEDED(RegisterDragDrop(m_hwnd, dt))) {
+        m_dropTarget = dt;
+    } else {
+        dt->Detach();
+        dt->Release();
+    }
     ApplyWindowStyleAndRoundCorners();
     ApplyWindowEffects();
 
@@ -610,15 +820,28 @@ LRESULT MainWindow::WndProc(UINT msg, WPARAM wParam, LPARAM lParam) {
             m_pendingHoverGroupIdx = -1;
             return 0;
         }
+        if (wParam == kTimerDragAnim) {
+            StepDragAnimation();
+            return 0;
+        }
         if (wParam == kTimerItemTooltip) {
             KillTimer(m_hwnd, kTimerItemTooltip);
-            if (m_pendingTooltipIdx >= 0 && !m_menuActive && !m_isDraggingItem &&
+            if (m_pendingTooltipIdx >= 0 && !m_menuActive && m_dragKind == DragKind::None &&
                 m_hover.zone == HitZone::GridItem && m_hover.index == m_pendingTooltipIdx) {
                 ShowItemTooltip(m_pendingTooltipIdx);
             }
             return 0;
         }
         break;
+
+    case WM_CAPTURECHANGED:
+        if (m_draggingScroll) {
+            m_draggingScroll = false;
+        }
+        if (m_dragKind != DragKind::None || m_pressKind != DragKind::None) {
+            CancelActiveDrag();
+        }
+        return 0;
 
     case kMsgSearchBlurCheck:
         if (m_searchOpen && !m_menuActive && GetFocus() != m_hwndSearch) {
@@ -685,6 +908,13 @@ LRESULT MainWindow::WndProc(UINT msg, WPARAM wParam, LPARAM lParam) {
         KillTimer(m_hwnd, kTimerSaveConfig);
         KillTimer(m_hwnd, kTimerHoverGroup);
         KillTimer(m_hwnd, kTimerItemTooltip);
+        StopDragAnimTimer();
+        if (m_dropTarget) {
+            static_cast<MainWindowDropTarget*>(m_dropTarget)->Detach();
+            RevokeDragDrop(m_hwnd);
+            m_dropTarget->Release();
+            m_dropTarget = nullptr;
+        }
         HideItemTooltip();
         if (m_tooltipHwnd && IsWindow(m_tooltipHwnd)) {
             DestroyWindow(m_tooltipHwnd);
@@ -772,6 +1002,18 @@ void MainWindow::RecalculateLayout() {
             auto itMeta = m_config.pluginCustomMeta.find(entries[i].id);
             if (itMeta != m_config.pluginCustomMeta.end() && itMeta->second.hiddenInBar) continue;
             shownCandidates.push_back(i);
+        }
+        // 按用户拖动保存的 pluginOrder 排序（未记录的新插件保持原顺序排后）
+        if (!m_config.pluginOrder.empty() && shownCandidates.size() > 1) {
+            auto rankOf = [&](const std::wstring& id) -> size_t {
+                for (size_t r = 0; r < m_config.pluginOrder.size(); ++r) {
+                    if (_wcsicmp(m_config.pluginOrder[r].c_str(), id.c_str()) == 0) return r;
+                }
+                return m_config.pluginOrder.size();
+            };
+            std::stable_sort(shownCandidates.begin(), shownCandidates.end(), [&](size_t a, size_t b) {
+                return rankOf(entries[a].id) < rankOf(entries[b].id);
+            });
         }
 
         auto calcChipW = [&](size_t idx) -> float {
@@ -958,6 +1200,130 @@ void MainWindow::OnPaint() {
     DrawScrollbar(rt, pal);
     DrawPluginBar(rt, pal);
 
+    // 顶层绘制跟随鼠标的半透明浮起卡片（项目 / 分组 / 插件）
+    if (m_dragKind == DragKind::GridItem && m_pressItemIdx >= 0 &&
+        m_pressItemIdx < static_cast<int>(m_visibleItems.size()) &&
+        m_pressItemIdx < static_cast<int>(m_itemCellRects.size())) {
+        const auto& base = m_itemCellRects[m_pressItemIdx];
+        float w = base.right - base.left;
+        float h = base.bottom - base.top;
+        D2D1_RECT_F card = D2D1::RectF(m_dragCurX - w * 0.5f, m_dragCurY - h * 0.5f,
+                                       m_dragCurX + w * 0.5f, m_dragCurY + h * 0.5f);
+        D2D1_RECT_F shadow = OffsetRectF(card, 0.0f, 3.0f);
+        rt->FillRoundedRectangle(D2D1::RoundedRect(shadow, 9.0f, 9.0f),
+                                 m_renderer.Brush(D2DRenderer::Hex(0x000000, 0.16f)));
+        rt->FillRoundedRectangle(D2D1::RoundedRect(card, 8.0f, 8.0f),
+                                 m_renderer.Brush(D2DRenderer::Hex(pal.cardBg, 0.94f)));
+        rt->DrawRoundedRectangle(D2D1::RoundedRect(card, 8.0f, 8.0f),
+                                 m_renderer.Brush(D2DRenderer::Hex(pal.accent, 0.95f)), 1.5f);
+
+        const auto& ref = m_visibleItems[m_pressItemIdx];
+        if (ref.groupIndex >= 0 && ref.groupIndex < static_cast<int>(m_config.groups.size()) &&
+            ref.itemIndex >= 0 && ref.itemIndex < static_cast<int>(m_config.groups[ref.groupIndex].items.size())) {
+            const auto& item = m_config.groups[ref.groupIndex].items[ref.itemIndex];
+            std::wstring iconSrc = !item.rawPath.empty() && ShellHelper::PathExists(item.rawPath)
+                                       ? item.rawPath : item.targetPath;
+            ID2D1Bitmap* bmp = m_iconCache.GetItemBitmap(rt, item.id, iconSrc);
+            float iconDip = GetIconDipSize(m_config.iconSize);
+            if (m_config.viewMode == ViewMode::List) {
+                float listIcon = std::min(iconDip * 0.72f, h - 10.0f);
+                D2D1_RECT_F iconRect = D2D1::RectF(card.left + 10.0f, card.top + (h - listIcon) * 0.5f,
+                                                   card.left + 10.0f + listIcon, card.top + (h + listIcon) * 0.5f);
+                if (bmp) rt->DrawBitmap(bmp, iconRect, 0.95f, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR);
+                else if (ShellHelper::IsUrlPath(item.targetPath) || ShellHelper::IsUrlPath(item.rawPath)) m_renderer.DrawWebIconPlaceholder(iconRect);
+                else m_renderer.DrawMissingPlaceholder(iconRect);
+                D2D1_RECT_F nameRect = D2D1::RectF(iconRect.right + 10.0f, card.top + 4.0f, card.right - 8.0f, card.bottom - 4.0f);
+                rt->DrawTextW(item.name.c_str(), static_cast<UINT32>(item.name.size()),
+                              m_renderer.TabLeftFormat(false), nameRect,
+                              m_renderer.Brush(D2DRenderer::Hex(pal.textPrimary)));
+            } else {
+                float iconX = card.left + (w - iconDip) * 0.5f;
+                float iconY = card.top + 8.0f;
+                D2D1_RECT_F iconRect = D2D1::RectF(iconX, iconY, iconX + iconDip, iconY + iconDip);
+                if (bmp) rt->DrawBitmap(bmp, iconRect, 0.95f, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR);
+                else if (ShellHelper::IsUrlPath(item.targetPath) || ShellHelper::IsUrlPath(item.rawPath)) m_renderer.DrawWebIconPlaceholder(iconRect);
+                else m_renderer.DrawMissingPlaceholder(iconRect);
+                D2D1_RECT_F textRect = D2D1::RectF(card.left + 4.0f, iconRect.bottom + 5.0f, card.right - 4.0f, card.bottom - 4.0f);
+                rt->DrawTextW(item.name.c_str(), static_cast<UINT32>(item.name.size()),
+                              m_renderer.ItemFormat(), textRect,
+                              m_renderer.Brush(D2DRenderer::Hex(pal.textPrimary)));
+            }
+        }
+    } else if (m_dragKind == DragKind::GroupTab && m_pressItemIdx >= 0 &&
+               m_pressItemIdx < static_cast<int>(m_groupTabRects.size()) &&
+               m_pressItemIdx < static_cast<int>(m_config.groups.size())) {
+        const auto& base = m_groupTabRects[m_pressItemIdx];
+        float w = base.right - base.left;
+        float h = base.bottom - base.top;
+        D2D1_RECT_F card = D2D1::RectF(m_dragCurX - w * 0.5f, m_dragCurY - h * 0.5f,
+                                       m_dragCurX + w * 0.5f, m_dragCurY + h * 0.5f);
+        rt->FillRoundedRectangle(D2D1::RoundedRect(OffsetRectF(card, 0.0f, 2.0f), 7.0f, 7.0f),
+                                 m_renderer.Brush(D2DRenderer::Hex(0x000000, 0.14f)));
+        rt->FillRoundedRectangle(D2D1::RoundedRect(card, 6.0f, 6.0f),
+                                 m_renderer.Brush(D2DRenderer::Hex(pal.cardBg, 0.94f)));
+        rt->DrawRoundedRectangle(D2D1::RoundedRect(card, 6.0f, 6.0f),
+                                 m_renderer.Brush(D2DRenderer::Hex(pal.accent, 0.95f)), 1.4f);
+        D2D1_RECT_F textRect = card;
+        IDWriteTextFormat* fmt = m_renderer.TabFormat(true);
+        if (m_config.groupPosition == GroupPosition::Left) {
+            textRect.left += 10.0f;
+            fmt = m_renderer.TabLeftFormat(true);
+        }
+        const auto& name = m_config.groups[m_pressItemIdx].name;
+        rt->DrawTextW(name.c_str(), static_cast<UINT32>(name.size()), fmt, textRect,
+                      m_renderer.Brush(D2DRenderer::Hex(pal.textPrimary)));
+    } else if (m_dragKind == DragKind::PluginItem && m_pressItemIdx >= 0 &&
+               m_pressItemIdx < static_cast<int>(m_pluginItemRects.size()) &&
+               m_pressItemIdx < static_cast<int>(m_visiblePluginIndices.size())) {
+        const auto& entries = m_plugins.Entries();
+        size_t entryIdx = m_visiblePluginIndices[m_pressItemIdx];
+        if (entryIdx < entries.size()) {
+            const auto& entry = entries[entryIdx];
+            const auto& base = m_pluginItemRects[m_pressItemIdx];
+            float w = base.right - base.left;
+            float h = base.bottom - base.top;
+            D2D1_RECT_F card = D2D1::RectF(m_dragCurX - w * 0.5f, m_dragCurY - h * 0.5f,
+                                           m_dragCurX + w * 0.5f, m_dragCurY + h * 0.5f);
+            rt->FillRoundedRectangle(D2D1::RoundedRect(OffsetRectF(card, 0.0f, 2.0f), 7.0f, 7.0f),
+                                     m_renderer.Brush(D2DRenderer::Hex(0x000000, 0.14f)));
+            rt->FillRoundedRectangle(D2D1::RoundedRect(card, 6.0f, 6.0f),
+                                     m_renderer.Brush(D2DRenderer::Hex(pal.selectedBg, 0.95f)));
+            rt->DrawRoundedRectangle(D2D1::RoundedRect(card, 6.0f, 6.0f),
+                                     m_renderer.Brush(D2DRenderer::Hex(pal.accent, 0.95f)), 1.4f);
+
+            std::wstring customIcon;
+            auto itMeta = m_config.pluginCustomMeta.find(entry.id);
+            if (itMeta != m_config.pluginCustomMeta.end()) customIcon = itMeta->second.customIconPath;
+            ID2D1Bitmap* bmp = nullptr;
+            if (!customIcon.empty()) bmp = m_iconCache.GetCustomIconBitmap(rt, customIcon);
+            if (!bmp) bmp = m_iconCache.GetFileBitmap(rt, entry.filePath);
+
+            bool iconOnly = (m_config.pluginDisplayMode == PluginDisplayMode::IconOnly);
+            if (iconOnly) {
+                if (bmp) {
+                    float padX = (w - 18.0f) * 0.5f;
+                    rt->DrawBitmap(bmp, D2D1::RectF(card.left + padX, card.top + 4.0f, card.left + padX + 18.0f, card.bottom - 4.0f),
+                                   0.95f, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR);
+                } else {
+                    m_renderer.DrawPluginTypeIcon(D2D1::RectF(card.left + 4.0f, card.top + 4.0f, card.right - 4.0f, card.bottom - 4.0f),
+                                                  static_cast<int>(entry.type), entry.loaded && !entry.faulted);
+                }
+            } else {
+                if (bmp) {
+                    rt->DrawBitmap(bmp, D2D1::RectF(card.left + 5.0f, card.top + 4.0f, card.left + 23.0f, card.bottom - 4.0f),
+                                   0.95f, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR);
+                } else {
+                    m_renderer.DrawPluginTypeIcon(D2D1::RectF(card.left + 5.0f, card.top + 4.0f, card.left + 23.0f, card.bottom - 4.0f),
+                                                  static_cast<int>(entry.type), entry.loaded && !entry.faulted);
+                }
+                std::wstring dispName = GetPluginDisplayName(entry);
+                rt->DrawTextW(dispName.c_str(), static_cast<UINT32>(dispName.size()), m_renderer.PluginFormat(),
+                              D2D1::RectF(card.left + 28.0f, card.top, card.right - 6.0f, card.bottom),
+                              m_renderer.Brush(D2DRenderer::Hex(entry.faulted ? 0xEF4444 : pal.textPrimary)));
+            }
+        }
+    }
+
     rt->DrawRectangle(D2D1::RectF(0.5f, 0.5f, m_widthDip - 0.5f, m_heightDip - 0.5f),
                       m_renderer.Brush(D2DRenderer::Hex(pal.border)), 1.0f);
 
@@ -1050,9 +1416,23 @@ void MainWindow::DrawGroupBar(ID2D1HwndRenderTarget* rt, const ThemePalette& pal
     }
 
     for (size_t i = 0; i < m_groupTabRects.size() && i < m_config.groups.size(); ++i) {
+        if (m_dragKind == DragKind::GroupTab && static_cast<int>(i) == m_pressItemIdx) {
+            D2D1_RECT_F slot = m_groupTabRects[i];
+            if (m_dragTargetIdx >= 0 && m_dragTargetIdx < static_cast<int>(m_groupTabRects.size())) {
+                slot = m_groupTabRects[m_dragTargetIdx];
+            }
+            rt->FillRoundedRectangle(D2D1::RoundedRect(slot, 6.0f, 6.0f),
+                                     m_renderer.Brush(D2DRenderer::Hex(pal.accent, 0.10f)));
+            rt->DrawRoundedRectangle(D2D1::RoundedRect(slot, 6.0f, 6.0f),
+                                     m_renderer.Brush(D2DRenderer::Hex(pal.accent, 0.45f)), 1.0f);
+            continue;
+        }
         bool active = (static_cast<int>(i) == m_config.activeGroupIndex) && m_searchQuery.empty();
-        bool hovered = (m_hover.zone == HitZone::GroupTab && m_hover.index == static_cast<int>(i));
-        const auto& r = m_groupTabRects[i];
+        bool hovered = (m_dragKind == DragKind::None && m_hover.zone == HitZone::GroupTab && m_hover.index == static_cast<int>(i));
+        D2D1_RECT_F r = m_groupTabRects[i];
+        if (i < m_groupAnimOffsets.size()) {
+            r = OffsetRectF(r, m_groupAnimOffsets[i].x, m_groupAnimOffsets[i].y);
+        }
 
         if (hovered && !active) {
             rt->FillRoundedRectangle(D2D1::RoundedRect(r, 6.0f, 6.0f),
@@ -1102,25 +1482,39 @@ void MainWindow::DrawItemGrid(ID2D1HwndRenderTarget* rt, const ThemePalette& pal
     bool isList = (m_config.viewMode == ViewMode::List);
 
     for (size_t i = 0; i < m_visibleItems.size() && i < m_itemCellRects.size(); ++i) {
+        if (m_dragKind == DragKind::GridItem && static_cast<int>(i) == m_pressItemIdx) {
+            if (!m_dragOverPluginBar && m_dragTargetIdx >= 0 &&
+                m_dragTargetIdx < static_cast<int>(m_itemCellRects.size())) {
+                D2D1_RECT_F slot = m_itemCellRects[m_dragTargetIdx];
+                slot.top -= m_scrollY;
+                slot.bottom -= m_scrollY;
+                if (slot.bottom >= m_rcGrid.top && slot.top <= m_rcGrid.bottom) {
+                    D2D1_RECT_F bg = D2D1::RectF(slot.left + 3.0f, slot.top + 2.0f, slot.right - 3.0f, slot.bottom - 2.0f);
+                    rt->FillRoundedRectangle(D2D1::RoundedRect(bg, 8.0f, 8.0f),
+                                             m_renderer.Brush(D2DRenderer::Hex(pal.accent, 0.10f)));
+                    rt->DrawRoundedRectangle(D2D1::RoundedRect(bg, 8.0f, 8.0f),
+                                             m_renderer.Brush(D2DRenderer::Hex(pal.accent, 0.50f)), 1.2f);
+                }
+            }
+            continue;
+        }
         D2D1_RECT_F cell = m_itemCellRects[i];
+        if (i < m_itemAnimOffsets.size()) {
+            cell = OffsetRectF(cell, m_itemAnimOffsets[i].x, m_itemAnimOffsets[i].y);
+        }
         cell.top -= m_scrollY;
         cell.bottom -= m_scrollY;
         if (cell.bottom < m_rcGrid.top || cell.top > m_rcGrid.bottom) continue;
 
         const auto& ref = m_visibleItems[i];
         const auto& item = m_config.groups[ref.groupIndex].items[ref.itemIndex];
-        bool hovered = (m_hover.zone == HitZone::GridItem && m_hover.index == static_cast<int>(i));
+        bool hovered = (m_dragKind == DragKind::None && m_hover.zone == HitZone::GridItem && m_hover.index == static_cast<int>(i));
         bool selected = (m_selectedVisibleIdx == static_cast<int>(i));
-        bool isDragTarget = (m_isDraggingItem && m_dragTargetIdx == static_cast<int>(i));
 
-        if (hovered || selected || isDragTarget) {
+        if (hovered || selected) {
             D2D1_RECT_F bg = D2D1::RectF(cell.left + 3.0f, cell.top + 2.0f, cell.right - 3.0f, cell.bottom - 2.0f);
             rt->FillRoundedRectangle(D2D1::RoundedRect(bg, 8.0f, 8.0f),
                                      m_renderer.Brush(D2DRenderer::Hex(selected ? pal.selectedBg : pal.hoverBg, 0.85f)));
-            if (isDragTarget) {
-                rt->DrawRoundedRectangle(D2D1::RoundedRect(bg, 8.0f, 8.0f),
-                                         m_renderer.Brush(D2DRenderer::Hex(pal.accent)), 1.5f);
-            }
         }
 
         std::wstring iconSrc = !item.rawPath.empty() && ShellHelper::PathExists(item.rawPath)
@@ -1199,8 +1593,9 @@ void MainWindow::DrawPluginBar(ID2D1HwndRenderTarget* rt, const ThemePalette& pa
                  m_renderer.Brush(D2DRenderer::Hex(pal.divider)), 1.0f);
 
     const auto& entries = m_plugins.Entries();
+    bool showDropHighlight = (m_dragKind == DragKind::GridItem && m_dragOverPluginBar) || m_oleDropOverPluginBar;
     if (m_visiblePluginIndices.empty() && m_overflowPluginIndices.empty()) {
-        if (m_isDraggingItem && m_dragOverPluginBar) {
+        if (showDropHighlight) {
             D2D1_RECT_F dropRc = D2D1::RectF(m_rcPluginBar.left + 4.0f, m_rcPluginBar.top + 3.0f,
                                              m_rcPluginBar.right - 4.0f, m_rcPluginBar.bottom - 3.0f);
             D2D1_ROUNDED_RECT drr = D2D1::RoundedRect(dropRc, 7.0f, 7.0f);
@@ -1211,7 +1606,7 @@ void MainWindow::DrawPluginBar(ID2D1HwndRenderTarget* rt, const ThemePalette& pa
                           dropRc, m_renderer.Brush(D2DRenderer::Hex(pal.accent)));
         } else {
             D2D1_RECT_F hintRect = D2D1::RectF(12.0f, m_rcPluginBar.top, m_widthDip - 12.0f, m_rcPluginBar.bottom);
-            const wchar_t* tip = L"插件栏：可拖入程序、系统功能或 .dll / .py";
+            const wchar_t* tip = L"插件栏：可拖入程序、网址、系统功能或 .dll / .py";
             rt->DrawTextW(tip, static_cast<UINT32>(wcslen(tip)), m_renderer.PluginFormat(),
                           hintRect, m_renderer.Brush(D2DRenderer::Hex(pal.textMuted)));
         }
@@ -1220,11 +1615,25 @@ void MainWindow::DrawPluginBar(ID2D1HwndRenderTarget* rt, const ThemePalette& pa
 
     bool iconOnly = (m_config.pluginDisplayMode == PluginDisplayMode::IconOnly);
     for (size_t i = 0; i < m_pluginItemRects.size() && i < m_visiblePluginIndices.size(); ++i) {
+        if (m_dragKind == DragKind::PluginItem && static_cast<int>(i) == m_pressItemIdx) {
+            D2D1_RECT_F slot = m_pluginItemRects[i];
+            if (m_dragTargetIdx >= 0 && m_dragTargetIdx < static_cast<int>(m_pluginItemRects.size())) {
+                slot = m_pluginItemRects[m_dragTargetIdx];
+            }
+            rt->FillRoundedRectangle(D2D1::RoundedRect(slot, 6.0f, 6.0f),
+                                     m_renderer.Brush(D2DRenderer::Hex(pal.accent, 0.10f)));
+            rt->DrawRoundedRectangle(D2D1::RoundedRect(slot, 6.0f, 6.0f),
+                                     m_renderer.Brush(D2DRenderer::Hex(pal.accent, 0.50f)), 1.1f);
+            continue;
+        }
         size_t entryIdx = m_visiblePluginIndices[i];
         if (entryIdx >= entries.size()) continue;
         const auto& entry = entries[entryIdx];
-        const auto& r = m_pluginItemRects[i];
-        bool hovered = (m_hover.zone == HitZone::PluginItem && m_hover.index == static_cast<int>(i));
+        D2D1_RECT_F r = m_pluginItemRects[i];
+        if (i < m_pluginAnimOffsets.size()) {
+            r = OffsetRectF(r, m_pluginAnimOffsets[i].x, m_pluginAnimOffsets[i].y);
+        }
+        bool hovered = (m_dragKind == DragKind::None && m_hover.zone == HitZone::PluginItem && m_hover.index == static_cast<int>(i));
 
         D2D1_ROUNDED_RECT rr = D2D1::RoundedRect(r, 6.0f, 6.0f);
         rt->FillRoundedRectangle(rr, m_renderer.Brush(D2DRenderer::Hex(hovered ? pal.selectedBg : pal.cardBg, 0.92f)));
@@ -1283,8 +1692,8 @@ void MainWindow::DrawPluginBar(ID2D1HwndRenderTarget* rt, const ThemePalette& pa
         rt->DrawLine(D2D1::Point2F(cx + 4.2f, cy), D2D1::Point2F(cx + 0.6f, cy + 3.6f), iconBrush, 1.5f);
     }
 
-    // 拖动网格项目悬停在插件栏上方时，给出醒目的放入高亮提示
-    if (m_isDraggingItem && m_dragOverPluginBar) {
+    // 拖动网格项目或外部文件/网址悬停在插件栏上方时，给出醒目的放入高亮提示
+    if (showDropHighlight) {
         D2D1_RECT_F dropRc = D2D1::RectF(m_rcPluginBar.left + 4.0f, m_rcPluginBar.top + 3.0f,
                                          m_rcPluginBar.right - 4.0f, m_rcPluginBar.bottom - 3.0f);
         D2D1_ROUNDED_RECT drr = D2D1::RoundedRect(dropRc, 7.0f, 7.0f);
@@ -1322,25 +1731,80 @@ void MainWindow::OnMouseMove(float xDip, float yDip) {
         return;
     }
 
-    // 项目拖动检测：支持网格内拖动排序（ManualDrag 且非搜索态）以及拖入底部插件栏添加
-    if (m_pressItemIdx >= 0) {
+    // 三区拖动检测：网格项目（任意排序模式均支持拖动，自动切为手动排序；也支持拖入插件栏）、分组标签、插件栏
+    if (m_pressKind != DragKind::None && m_pressItemIdx >= 0) {
         float dist = std::hypot(xDip - m_pressStartX, yDip - m_pressStartY);
-        if (!m_isDraggingItem && dist >= 6.0f) {
-            m_isDraggingItem = true;
-            SetCapture(m_hwnd);
-        }
-        if (m_isDraggingItem) {
-            bool overPlugin = (m_rcPluginBar.bottom > m_rcPluginBar.top && yDip >= m_rcPluginBar.top);
-            int target = -1;
-            if (!overPlugin && m_config.sortMode == SortMode::ManualDrag && m_searchQuery.empty()) {
-                HitResult hit = HitTestDip(xDip, yDip);
-                target = (hit.zone == HitZone::GridItem) ? hit.index : -1;
+        if (m_dragKind == DragKind::None && dist >= 6.0f) {
+            bool canStart = false;
+            if (m_pressKind == DragKind::GridItem) {
+                canStart = (m_pressItemIdx < static_cast<int>(m_visibleItems.size()));
+            } else if (m_pressKind == DragKind::GroupTab) {
+                canStart = (m_config.groups.size() > 1 && m_pressItemIdx < static_cast<int>(m_groupTabRects.size()));
+            } else if (m_pressKind == DragKind::PluginItem) {
+                canStart = (m_visiblePluginIndices.size() > 1 && m_pressItemIdx < static_cast<int>(m_pluginItemRects.size()));
             }
-            if (target != m_dragTargetIdx || overPlugin != m_dragOverPluginBar) {
+            if (canStart) {
+                m_dragKind = m_pressKind;
+                m_isDraggingItem = (m_dragKind == DragKind::GridItem);
+                m_dragTargetIdx = m_pressItemIdx;
+                m_dragCurX = xDip;
+                m_dragCurY = yDip;
+                SetCapture(m_hwnd);
+                StartDragAnimTimer();
+            }
+        }
+        if (m_dragKind != DragKind::None) {
+            m_dragCurX = xDip;
+            m_dragCurY = yDip;
+            if (m_dragKind == DragKind::GridItem) {
+                bool overPlugin = (m_rcPluginBar.bottom > m_rcPluginBar.top && yDip >= m_rcPluginBar.top);
+                int target = m_pressItemIdx;
+                if (!overPlugin && m_searchQuery.empty() && !m_itemCellRects.empty()) {
+                    float contentY = yDip + m_scrollY;
+                    float bestDist = 1e30f;
+                    int bestIdx = m_pressItemIdx;
+                    for (size_t i = 0; i < m_itemCellRects.size() && i < m_visibleItems.size(); ++i) {
+                        float cx = (m_itemCellRects[i].left + m_itemCellRects[i].right) * 0.5f;
+                        float cy = (m_itemCellRects[i].top + m_itemCellRects[i].bottom) * 0.5f;
+                        float d = (xDip - cx) * (xDip - cx) + (contentY - cy) * (contentY - cy);
+                        if (d < bestDist) {
+                            bestDist = d;
+                            bestIdx = static_cast<int>(i);
+                        }
+                    }
+                    target = bestIdx;
+                }
                 m_dragTargetIdx = target;
                 m_dragOverPluginBar = overPlugin;
-                InvalidateRect(m_hwnd, nullptr, FALSE);
+            } else if (m_dragKind == DragKind::GroupTab) {
+                float bestDist = 1e30f;
+                int bestIdx = m_pressItemIdx;
+                bool isTop = (m_config.groupPosition == GroupPosition::Top);
+                for (size_t i = 0; i < m_groupTabRects.size() && i < m_config.groups.size(); ++i) {
+                    float c = isTop
+                        ? (m_groupTabRects[i].left + m_groupTabRects[i].right) * 0.5f
+                        : (m_groupTabRects[i].top + m_groupTabRects[i].bottom) * 0.5f;
+                    float d = std::fabs((isTop ? xDip : yDip) - c);
+                    if (d < bestDist) {
+                        bestDist = d;
+                        bestIdx = static_cast<int>(i);
+                    }
+                }
+                m_dragTargetIdx = bestIdx;
+            } else if (m_dragKind == DragKind::PluginItem) {
+                float bestDist = 1e30f;
+                int bestIdx = m_pressItemIdx;
+                for (size_t i = 0; i < m_pluginItemRects.size() && i < m_visiblePluginIndices.size(); ++i) {
+                    float cx = (m_pluginItemRects[i].left + m_pluginItemRects[i].right) * 0.5f;
+                    float d = std::fabs(xDip - cx);
+                    if (d < bestDist) {
+                        bestDist = d;
+                        bestIdx = static_cast<int>(i);
+                    }
+                }
+                m_dragTargetIdx = bestIdx;
             }
+            InvalidateRect(m_hwnd, nullptr, FALSE);
             return;
         }
     }
@@ -1386,13 +1850,31 @@ void MainWindow::OnLButtonDown(float xDip, float yDip) {
     }
     if (hit.zone == HitZone::GridItem) {
         m_selectedVisibleIdx = hit.index;
+        m_pressKind = DragKind::GridItem;
         m_pressItemIdx = hit.index;
         m_pressStartX = xDip;
         m_pressStartY = yDip;
+        m_dragKind = DragKind::None;
         m_isDraggingItem = false;
         m_dragTargetIdx = -1;
         m_dragOverPluginBar = false;
         InvalidateRect(m_hwnd, nullptr, FALSE);
+    } else if (hit.zone == HitZone::GroupTab) {
+        m_pressKind = DragKind::GroupTab;
+        m_pressItemIdx = hit.index;
+        m_pressStartX = xDip;
+        m_pressStartY = yDip;
+        m_dragKind = DragKind::None;
+        m_isDraggingItem = false;
+        m_dragTargetIdx = -1;
+    } else if (hit.zone == HitZone::PluginItem) {
+        m_pressKind = DragKind::PluginItem;
+        m_pressItemIdx = hit.index;
+        m_pressStartX = xDip;
+        m_pressStartY = yDip;
+        m_dragKind = DragKind::None;
+        m_isDraggingItem = false;
+        m_dragTargetIdx = -1;
     }
 }
 
@@ -1403,42 +1885,121 @@ void MainWindow::OnLButtonUp(float xDip, float yDip) {
         return;
     }
 
-    if (m_isDraggingItem) {
-        ReleaseCapture();
-        if (m_dragOverPluginBar && m_pressItemIdx >= 0 &&
-            m_pressItemIdx < static_cast<int>(m_visibleItems.size())) {
-            VisibleItemRef ref = m_visibleItems[m_pressItemIdx];
-            m_isDraggingItem = false;
-            m_pressItemIdx = -1;
-            m_dragTargetIdx = -1;
-            m_dragOverPluginBar = false;
-            PinLaunchItemToPluginBar(ref);
-            return;
-        }
-        if (m_pressItemIdx >= 0 && m_dragTargetIdx >= 0 && m_pressItemIdx != m_dragTargetIdx &&
-            m_pressItemIdx < static_cast<int>(m_visibleItems.size()) &&
-            m_dragTargetIdx < static_cast<int>(m_visibleItems.size())) {
-            int gi = m_config.activeGroupIndex;
-            auto& items = m_config.groups[gi].items;
-            int fromIdx = m_visibleItems[m_pressItemIdx].itemIndex;
-            int toIdx = m_visibleItems[m_dragTargetIdx].itemIndex;
-            if (fromIdx >= 0 && toIdx >= 0 &&
-                fromIdx < static_cast<int>(items.size()) && toIdx < static_cast<int>(items.size())) {
-                LaunchItem moved = std::move(items[fromIdx]);
-                items.erase(items.begin() + fromIdx);
-                items.insert(items.begin() + toIdx, std::move(moved));
-                m_selectedVisibleIdx = m_dragTargetIdx;
+    if (m_dragKind != DragKind::None) {
+        DragKind kind = m_dragKind;
+        int fromVis = m_pressItemIdx;
+        int toVis = m_dragTargetIdx;
+        bool overPlugin = m_dragOverPluginBar;
+        CancelActiveDrag();
+
+        if (kind == DragKind::GridItem) {
+            if (overPlugin && fromVis >= 0 && fromVis < static_cast<int>(m_visibleItems.size())) {
+                PinLaunchItemToPluginBar(m_visibleItems[fromVis]);
+                return;
+            }
+            if (m_searchQuery.empty() && fromVis >= 0 && toVis >= 0 && fromVis != toVis &&
+                fromVis < static_cast<int>(m_visibleItems.size()) &&
+                toVis < static_cast<int>(m_visibleItems.size())) {
+                int gi = m_config.activeGroupIndex;
+                if (gi >= 0 && gi < static_cast<int>(m_config.groups.size())) {
+                    auto& items = m_config.groups[gi].items;
+                    // 若当前是按名称/按频次排序，先将当前视觉顺序固化为手动排序，确保拖动始终生效
+                    if (m_config.sortMode != SortMode::ManualDrag) {
+                        std::vector<LaunchItem> reordered;
+                        reordered.reserve(items.size());
+                        std::vector<bool> taken(items.size(), false);
+                        for (const auto& ref : m_visibleItems) {
+                            if (ref.groupIndex == gi && ref.itemIndex >= 0 &&
+                                ref.itemIndex < static_cast<int>(items.size()) && !taken[ref.itemIndex]) {
+                                taken[ref.itemIndex] = true;
+                                reordered.push_back(std::move(items[ref.itemIndex]));
+                            }
+                        }
+                        for (size_t i = 0; i < items.size(); ++i) {
+                            if (!taken[i]) reordered.push_back(std::move(items[i]));
+                        }
+                        items = std::move(reordered);
+                        m_config.sortMode = SortMode::ManualDrag;
+                        m_settingsWindow.RefreshView();
+                        if (fromVis < static_cast<int>(items.size()) && toVis < static_cast<int>(items.size())) {
+                            LaunchItem moved = std::move(items[fromVis]);
+                            items.erase(items.begin() + fromVis);
+                            items.insert(items.begin() + toVis, std::move(moved));
+                            m_selectedVisibleIdx = toVis;
+                            RecalculateLayout();
+                            ScheduleSaveConfig();
+                        }
+                    } else {
+                        int fromIdx = m_visibleItems[fromVis].itemIndex;
+                        int toIdx = m_visibleItems[toVis].itemIndex;
+                        if (fromIdx >= 0 && toIdx >= 0 &&
+                            fromIdx < static_cast<int>(items.size()) && toIdx < static_cast<int>(items.size())) {
+                            LaunchItem moved = std::move(items[fromIdx]);
+                            items.erase(items.begin() + fromIdx);
+                            items.insert(items.begin() + toIdx, std::move(moved));
+                            m_selectedVisibleIdx = toVis;
+                            RecalculateLayout();
+                            ScheduleSaveConfig();
+                        }
+                    }
+                }
+            }
+        } else if (kind == DragKind::GroupTab) {
+            if (fromVis >= 0 && toVis >= 0 && fromVis != toVis &&
+                fromVis < static_cast<int>(m_config.groups.size()) &&
+                toVis < static_cast<int>(m_config.groups.size())) {
+                uint64_t activeId = (m_config.activeGroupIndex >= 0 &&
+                                     m_config.activeGroupIndex < static_cast<int>(m_config.groups.size()))
+                                        ? m_config.groups[m_config.activeGroupIndex].id : 0;
+                Group moved = std::move(m_config.groups[fromVis]);
+                m_config.groups.erase(m_config.groups.begin() + fromVis);
+                m_config.groups.insert(m_config.groups.begin() + toVis, std::move(moved));
+                for (size_t i = 0; i < m_config.groups.size(); ++i) {
+                    if (m_config.groups[i].id == activeId) {
+                        m_config.activeGroupIndex = static_cast<int>(i);
+                        break;
+                    }
+                }
+                RecalculateLayout();
+                ScheduleSaveConfig();
+            }
+        } else if (kind == DragKind::PluginItem) {
+            if (fromVis >= 0 && toVis >= 0 && fromVis != toVis &&
+                fromVis < static_cast<int>(m_visiblePluginIndices.size()) &&
+                toVis < static_cast<int>(m_visiblePluginIndices.size())) {
+                const auto& entries = m_plugins.Entries();
+                std::vector<size_t> merged = m_visiblePluginIndices;
+                size_t movedIdx = merged[fromVis];
+                merged.erase(merged.begin() + fromVis);
+                merged.insert(merged.begin() + toVis, movedIdx);
+                for (size_t ov : m_overflowPluginIndices) merged.push_back(ov);
+
+                std::vector<std::wstring> newOrder;
+                newOrder.reserve(merged.size() + m_config.pluginOrder.size());
+                auto containsId = [&](const std::wstring& id) {
+                    for (const auto& s : newOrder) {
+                        if (_wcsicmp(s.c_str(), id.c_str()) == 0) return true;
+                    }
+                    return false;
+                };
+                for (size_t idx : merged) {
+                    if (idx < entries.size() && !containsId(entries[idx].id)) {
+                        newOrder.push_back(entries[idx].id);
+                    }
+                }
+                // 保留暂未启用/离线插件的历史排序位置
+                for (const auto& oldId : m_config.pluginOrder) {
+                    if (!containsId(oldId)) newOrder.push_back(oldId);
+                }
+                m_config.pluginOrder = std::move(newOrder);
                 RecalculateLayout();
                 ScheduleSaveConfig();
             }
         }
-        m_isDraggingItem = false;
-        m_pressItemIdx = -1;
-        m_dragTargetIdx = -1;
-        m_dragOverPluginBar = false;
         InvalidateRect(m_hwnd, nullptr, FALSE);
         return;
     }
+    m_pressKind = DragKind::None;
     m_pressItemIdx = -1;
 
     HitResult hit = HitTestDip(xDip, yDip);
@@ -1577,9 +2138,138 @@ void MainWindow::OnDropFiles(HDROP hDrop) {
         paths.push_back(std::move(p));
     }
     DragFinish(hDrop);
+    OnOleDropFiles(paths, dropYDip);
+}
 
-    if (dropYDip >= m_rcPluginBar.top) AddCustomPlugins(paths);
+void MainWindow::OnOleDropFiles(const std::vector<std::wstring>& paths, float dropYDip) {
+    m_oleDropOverPluginBar = false;
+    if (paths.empty()) return;
+    if (m_rcPluginBar.bottom > m_rcPluginBar.top && dropYDip >= m_rcPluginBar.top) AddCustomPlugins(paths);
     else AddFilesToCurrentGroup(paths);
+}
+
+void MainWindow::OnOleDropUrlText(const std::wstring& rawText, float dropYDip) {
+    m_oleDropOverPluginBar = false;
+    std::wstring url, title;
+    if (!NormalizeDroppedUrl(rawText, url, title)) return;
+
+    if (m_rcPluginBar.bottom > m_rcPluginBar.top && dropYDip >= m_rcPluginBar.top) {
+        auto& meta = m_config.pluginCustomMeta[url];
+        if (meta.customName.empty() && !title.empty()) {
+            meta.customName = title;
+        }
+        AddCustomPlugins({ url });
+        return;
+    }
+
+    if (m_config.groups.empty()) return;
+    if (m_config.activeGroupIndex < 0 || m_config.activeGroupIndex >= static_cast<int>(m_config.groups.size())) {
+        m_config.activeGroupIndex = 0;
+    }
+    LaunchItem item;
+    item.id = m_config.nextId++;
+    item.name = title.empty() ? url : title;
+    item.rawPath = url;
+    item.targetPath = url;
+    item.isMissing = false;
+    uint64_t newId = item.id;
+    m_config.groups[m_config.activeGroupIndex].items.push_back(std::move(item));
+    RecalculateLayout();
+    ScheduleSaveConfig();
+    InvalidateRect(m_hwnd, nullptr, FALSE);
+    FetchFaviconAsync(newId, url);
+}
+
+void MainWindow::SetOleDropHoverPluginBar(bool overPluginBar) {
+    if (m_oleDropOverPluginBar != overPluginBar) {
+        m_oleDropOverPluginBar = overPluginBar;
+        InvalidateRect(m_hwnd, nullptr, FALSE);
+    }
+}
+
+void MainWindow::StartDragAnimTimer() {
+    if (!m_dragAnimRunning && m_hwnd) {
+        m_dragAnimRunning = true;
+        SetTimer(m_hwnd, kTimerDragAnim, 16, nullptr);
+    }
+}
+
+void MainWindow::StopDragAnimTimer() {
+    if (m_dragAnimRunning && m_hwnd) {
+        KillTimer(m_hwnd, kTimerDragAnim);
+        m_dragAnimRunning = false;
+    }
+}
+
+void MainWindow::CancelActiveDrag() {
+    if (GetCapture() == m_hwnd) {
+        ReleaseCapture();
+    }
+    m_pressKind = DragKind::None;
+    m_dragKind = DragKind::None;
+    m_isDraggingItem = false;
+    m_pressItemIdx = -1;
+    m_dragTargetIdx = -1;
+    m_dragOverPluginBar = false;
+    m_itemAnimOffsets.clear();
+    m_groupAnimOffsets.clear();
+    m_pluginAnimOffsets.clear();
+    StopDragAnimTimer();
+    InvalidateRect(m_hwnd, nullptr, FALSE);
+}
+
+void MainWindow::StepDragAnimation() {
+    auto stepVector = [](std::vector<D2D1_POINT_2F>& offsets,
+                         const std::vector<D2D1_RECT_F>& baseRects,
+                         bool active, int fromIdx, int toIdx) -> bool {
+        if (offsets.size() != baseRects.size()) {
+            offsets.assign(baseRects.size(), D2D1::Point2F(0.0f, 0.0f));
+        }
+        bool anyMoving = false;
+        const size_t n = baseRects.size();
+        for (size_t i = 0; i < n; ++i) {
+            float tx = 0.0f, ty = 0.0f;
+            if (active && fromIdx >= 0 && toIdx >= 0 && fromIdx != toIdx &&
+                fromIdx < static_cast<int>(n) && toIdx < static_cast<int>(n) &&
+                static_cast<int>(i) != fromIdx) {
+                int idx = static_cast<int>(i);
+                int destIdx = idx;
+                if (fromIdx < toIdx && idx > fromIdx && idx <= toIdx) destIdx = idx - 1;
+                else if (fromIdx > toIdx && idx >= toIdx && idx < fromIdx) destIdx = idx + 1;
+                if (destIdx != idx) {
+                    tx = baseRects[destIdx].left - baseRects[idx].left;
+                    ty = baseRects[destIdx].top - baseRects[idx].top;
+                }
+            }
+            float dx = tx - offsets[i].x;
+            float dy = ty - offsets[i].y;
+            if (std::fabs(dx) < 0.35f && std::fabs(dy) < 0.35f) {
+                offsets[i].x = tx;
+                offsets[i].y = ty;
+            } else {
+                offsets[i].x += dx * 0.30f;
+                offsets[i].y += dy * 0.30f;
+                anyMoving = true;
+            }
+        }
+        return anyMoving;
+    };
+
+    bool moving = false;
+    moving |= stepVector(m_itemAnimOffsets, m_itemCellRects,
+                         m_dragKind == DragKind::GridItem && !m_dragOverPluginBar && m_searchQuery.empty(),
+                         m_pressItemIdx, m_dragTargetIdx);
+    moving |= stepVector(m_groupAnimOffsets, m_groupTabRects,
+                         m_dragKind == DragKind::GroupTab,
+                         m_pressItemIdx, m_dragTargetIdx);
+    moving |= stepVector(m_pluginAnimOffsets, m_pluginItemRects,
+                         m_dragKind == DragKind::PluginItem,
+                         m_pressItemIdx, m_dragTargetIdx);
+
+    if (m_dragKind == DragKind::None && !moving) {
+        StopDragAnimTimer();
+    }
+    InvalidateRect(m_hwnd, nullptr, FALSE);
 }
 
 LRESULT CALLBACK MainWindow::SearchEditSubclassProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {

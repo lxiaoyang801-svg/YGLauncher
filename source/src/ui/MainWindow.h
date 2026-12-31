@@ -13,6 +13,8 @@
 #include <unordered_map>
 #include <vector>
 
+struct IDropTarget;
+
 namespace sonic {
 
 class MainWindow {
@@ -25,6 +27,9 @@ public:
 
     bool Create(HINSTANCE hInstance, bool startMinimized);
     HWND Handle() const { return m_hwnd; }
+    void OnOleDropFiles(const std::vector<std::wstring>& paths, float dropYDip);
+    void OnOleDropUrlText(const std::wstring& rawText, float dropYDip);
+    void SetOleDropHoverPluginBar(bool overPluginBar);
 
 private:
     enum class HitZone {
@@ -89,6 +94,10 @@ private:
     void OnRButtonUp(float xDip, float yDip);
     void OnMouseWheel(int delta);
     void OnDropFiles(HDROP hDrop);
+    void StepDragAnimation();
+    void StartDragAnimTimer();
+    void StopDragAnimTimer();
+    void CancelActiveDrag();
 
     // 搜索栏与悬停信息卡片
     void ToggleSearchBox(bool show);
@@ -209,13 +218,25 @@ private:
     int m_overflowHoverIdx = -1;
     bool m_overflowMenuOpen = false;
 
+    enum class DragKind { None, GridItem, GroupTab, PluginItem };
+
     int m_pressItemIdx = -1;
+    DragKind m_pressKind = DragKind::None;
+    DragKind m_dragKind = DragKind::None;
     float m_pressStartX = 0.0f;
     float m_pressStartY = 0.0f;
+    float m_dragCurX = 0.0f;
+    float m_dragCurY = 0.0f;
     bool m_isDraggingItem = false;
     int m_dragTargetIdx = -1;
     bool m_dragOverPluginBar = false;
+    bool m_oleDropOverPluginBar = false;
+    bool m_dragAnimRunning = false;
+    std::vector<D2D1_POINT_2F> m_itemAnimOffsets;
+    std::vector<D2D1_POINT_2F> m_groupAnimOffsets;
+    std::vector<D2D1_POINT_2F> m_pluginAnimOffsets;
     int m_pendingHoverGroupIdx = -1;
+    IDropTarget* m_dropTarget = nullptr;
 
     // 贴边与全屏隐藏状态
     DockEdge m_dockEdge = DockEdge::None;
@@ -240,6 +261,7 @@ private:
     static constexpr UINT_PTR kTimerHoverGroup = 4;
     static constexpr UINT_PTR kTimerItemTooltip = 5;
     static constexpr UINT_PTR kTimerStartupTrim = 6;
+    static constexpr UINT_PTR kTimerDragAnim = 7;
     static constexpr UINT kMsgSearchBlurCheck = WM_APP + 105;
     static constexpr UINT kMsgFaviconReady = WM_APP + 106;
     static constexpr UINT kMsgDeferredInit = WM_APP + 108;
