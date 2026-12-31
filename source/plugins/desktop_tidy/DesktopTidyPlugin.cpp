@@ -60,6 +60,8 @@ constexpr UINT_PTR kTimerRestorePos      = 302;
 constexpr UINT_PTR kTimerIdleTrim        = 303;
 constexpr UINT_PTR kTimerRestorePosFinal = 304;
 int g_restorePosPollTries = 0;
+size_t g_restoreLastMatched = 0;
+int g_restoreStableTicks = 0;
 
 struct IconPosItem {
     std::wstring name;
@@ -291,14 +293,7 @@ void RestoreSystemDesktopIcons(const std::vector<SysIconOrigState>& origStates) 
     RegCloseKey(hKey);
 }
 
-// 即时刷新桌面视图（使系统虚拟图标与公共桌面快捷方式瞬间生效）
-void RefreshDesktopView(const std::wstring& desktopDir, const std::wstring& publicDesktopDir) {
-    if (!desktopDir.empty()) {
-        SHChangeNotify(SHCNE_UPDATEDIR, SHCNF_PATHW | SHCNF_FLUSH, desktopDir.c_str(), nullptr);
-    }
-    if (!publicDesktopDir.empty()) {
-        SHChangeNotify(SHCNE_UPDATEDIR, SHCNF_PATHW | SHCNF_FLUSH, publicDesktopDir.c_str(), nullptr);
-    }
+HWND FindDesktopDefView() {
     HWND hDefView = nullptr;
     HWND hProgman = FindWindowW(L"Progman", nullptr);
     if (hProgman) {
@@ -311,9 +306,27 @@ void RefreshDesktopView(const std::wstring& desktopDir, const std::wstring& publ
             if (hDefView) break;
         }
     }
+    return hDefView;
+}
+
+HWND FindDesktopListView() {
+    HWND hDefView = FindDesktopDefView();
+    return hDefView ? FindWindowExW(hDefView, nullptr, L"SysListView32", nullptr) : nullptr;
+}
+
+// 即时刷新桌面视图（使系统虚拟图标与公共桌面快捷方式瞬间生效）
+void RefreshDesktopView(const std::wstring& desktopDir, const std::wstring& publicDesktopDir) {
+    if (!desktopDir.empty()) {
+        SHChangeNotify(SHCNE_UPDATEDIR, SHCNF_PATHW | SHCNF_FLUSH, desktopDir.c_str(), nullptr);
+    }
+    if (!publicDesktopDir.empty()) {
+        SHChangeNotify(SHCNE_UPDATEDIR, SHCNF_PATHW | SHCNF_FLUSH, publicDesktopDir.c_str(), nullptr);
+    }
+    HWND hDefView = FindDesktopDefView();
     if (hDefView) {
-        // 0x7103 = Explorer 桌面视图 F5 刷新命令，瞬间同步注册表隐藏/显示系统图标
-        PostMessageW(hDefView, WM_COMMAND, 0x7103, 0);
+        // 0x7103 = Explorer 桌面视图 F5 刷新命令，使用 SendMessageTimeout 等待 Explorer 接手刷新
+        DWORD_PTR res = 0;
+        SendMessageTimeoutW(hDefView, WM_COMMAND, 0x7103, 0, SMTO_ABORTIFHUNG, 1000, &res);
     }
 }
 
@@ -551,11 +564,18 @@ bool IsDesktopAutoArrangeEnabled() {
     return (flags & FWF_AUTOARRANGE) != 0;
 }
 
-size_t RestoreDesktopIconPositions(const std::vector<IconPosItem>& saved) {
+size_t RestoreDesktopIconPositions(const std::vector<IconPosItem>& saved, bool onlyIfDrifted = false) {
     if (saved.empty()) return 0;
     ComPtr<IFolderView> view;
     ComPtr<IShellFolder> folder;
     if (!AcquireDesktopFolderView(view, folder)) return 0;
+
+    ComPtr<IFolderView2> view2;
+    DWORD origFlags = 0;
+    bool hasFlags = SUCCEEDED(view.As(&view2)) && view2 && SUCCEEDED(view2->GetCurrentFolderFlags(&origFlags));
+    if (hasFlags && (origFlags & FWF_AUTOARRANGE) != 0) {
+        return saved.size(); // 系统开启自动排列时，图标位置完全由系统接管
+    }
 
     std::unordered_map<std::wstring, POINT> posMap;
     posMap.reserve(saved.size());
@@ -568,12 +588,19 @@ size_t RestoreDesktopIconPositions(const std::vector<IconPosItem>& saved) {
 
     std::vector<PITEMID_CHILD> pidls;
     std::vector<POINT> pts;
+    bool anyDrifted = false;
     PITEMID_CHILD pidl = nullptr;
     ULONG fetched = 0;
     while (enumerator->Next(1, &pidl, &fetched) == S_OK && fetched == 1) {
         std::wstring name = GetPidlFileName(folder.Get(), pidl);
         auto it = posMap.find(ToLowerW(name));
         if (it != posMap.end()) {
+            POINT curPt = {};
+            if (FAILED(view->GetItemPosition(pidl, &curPt)) ||
+                std::abs(curPt.x - it->second.x) > 2 ||
+                std::abs(curPt.y - it->second.y) > 2) {
+                anyDrifted = true;
+            }
             pidls.push_back(pidl);
             pts.push_back(it->second);
         } else {
@@ -583,10 +610,30 @@ size_t RestoreDesktopIconPositions(const std::vector<IconPosItem>& saved) {
     }
 
     size_t matched = pidls.size();
-    if (!pidls.empty()) {
+    if (!pidls.empty() && (!onlyIfDrifted || anyDrifted)) {
+        // 关键修复：Windows 开启「将图标与网格对齐」(FWF_SNAPTOGRID) 时，批量恢复坐标若目标格被
+        // 尚未移走的图标占用，Explorer 会把图标强行弹飞到附近空位导致位置全部打乱。
+        // 正确做法：临时关闭 FWF_SNAPTOGRID + 暂停重绘 -> 一次性精准落位 -> 立刻恢复 FWF_SNAPTOGRID。
+        bool hadSnapToGrid = hasFlags && ((origFlags & FWF_SNAPTOGRID) != 0);
+        HWND hListView = FindDesktopListView();
+        if (hListView) SendMessageW(hListView, WM_SETREDRAW, FALSE, 0);
+        if (hadSnapToGrid) {
+            view2->SetCurrentFolderFlags(FWF_SNAPTOGRID, 0);
+        }
+
         std::vector<PCUITEMID_CHILD> constPidls(pidls.begin(), pidls.end());
         view->SelectAndPositionItems(static_cast<UINT>(constPidls.size()),
                                      constPidls.data(), pts.data(), SVSI_POSITIONITEM);
+
+        if (hadSnapToGrid) {
+            view2->SetCurrentFolderFlags(FWF_SNAPTOGRID, FWF_SNAPTOGRID);
+        }
+        // 清除定位产生的全选蓝框，保持桌面清爽
+        view->SelectItem(-1, SVSI_DESELECTOTHERS);
+        if (hListView) {
+            SendMessageW(hListView, WM_SETREDRAW, TRUE, 0);
+            InvalidateRect(hListView, nullptr, TRUE);
+        }
     }
     for (auto* p : pidls) CoTaskMemFree(p);
     return matched;
@@ -1171,6 +1218,8 @@ LRESULT CALLBACK WorkerWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam
         if (res.scheduleRestorePos && !res.restorePositions.empty()) {
             g_pendingRestorePositions = std::move(res.restorePositions);
             g_restorePosPollTries = 0;
+            g_restoreLastMatched = 0;
+            g_restoreStableTicks = 0;
             KillTimer(hwnd, kTimerRestorePosFinal);
             SetTimer(hwnd, kTimerRestorePos, 150, nullptr);
         }
@@ -1186,19 +1235,26 @@ LRESULT CALLBACK WorkerWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam
                 return 0;
             }
             ++g_restorePosPollTries;
-            size_t matched = RestoreDesktopIconPositions(g_pendingRestorePositions);
-            size_t targetNeed = std::max<size_t>(1, (g_pendingRestorePositions.size() * 85) / 100);
-            if (matched >= targetNeed || g_restorePosPollTries >= 15) {
+            size_t matched = RestoreDesktopIconPositions(g_pendingRestorePositions, false);
+            if (matched > 0 && matched == g_restoreLastMatched) {
+                ++g_restoreStableTicks;
+            } else {
+                g_restoreLastMatched = matched;
+                g_restoreStableTicks = 0;
+            }
+            bool allReady = (matched >= g_pendingRestorePositions.size());
+            bool settled  = (g_restoreStableTicks >= 3 && g_restorePosPollTries >= 4);
+            if (allReady || settled || g_restorePosPollTries >= 20) {
                 KillTimer(hwnd, kTimerRestorePos);
-                // 400ms 后二次校准，彻底抵消 Explorer 异步刷新尾帧重排
-                SetTimer(hwnd, kTimerRestorePosFinal, 400, nullptr);
+                // 500ms 后做一次幂等校准（仅在存在偏差 > 2px 时重设），彻底抵消 Explorer 尾帧重排
+                SetTimer(hwnd, kTimerRestorePosFinal, 500, nullptr);
             }
             return 0;
         }
         if (wParam == kTimerRestorePosFinal) {
             KillTimer(hwnd, kTimerRestorePosFinal);
             if (!g_pendingRestorePositions.empty()) {
-                RestoreDesktopIconPositions(g_pendingRestorePositions);
+                RestoreDesktopIconPositions(g_pendingRestorePositions, true);
                 g_pendingRestorePositions.clear();
                 g_pendingRestorePositions.shrink_to_fit();
             }
